@@ -37,7 +37,16 @@ function Stop-Discord {
     }
 }
 
+function Clear-VencordEnv {
+    # CLI 用の環境変数が Discord に引き継がれないよう、確実に外す
+    foreach ($n in 'VENCORD_USER_DATA_DIR', 'VENCORD_DEV_INSTALL') {
+        if (Test-Path -LiteralPath ('Env:' + $n)) { Remove-Item -LiteralPath ('Env:' + $n) -ErrorAction SilentlyContinue }
+        if (Test-Path -LiteralPath ('Env:' + $n)) { throw ($n + ' を外せませんでした。') }
+    }
+}
+
 function Start-Discord {
+    Clear-VencordEnv
     $u = Join-Path $env:LOCALAPPDATA 'Discord\Update.exe'
     if (Test-Path -LiteralPath $u) { Start-Process -FilePath $u -ArgumentList '--processStart', 'Discord.exe' }
 }
@@ -57,7 +66,10 @@ function Invoke-VencordCli([string[]]$CliArgs) {
         if (-not $p.WaitForExit(180000)) { try { $p.Kill() } catch {}; throw 'VencordInstallerCli がタイムアウトしました。' }
         return $p.ExitCode
     } finally {
-        $env:VENCORD_USER_DATA_DIR = $oldA; $env:VENCORD_DEV_INSTALL = $oldB
+        # CLI が Discord を再起動している場合があるので、閉じてから環境変数を戻す
+        if (-not $SkipDiscord) { Stop-Discord }
+        if ($null -eq $oldA) { Remove-Item Env:VENCORD_USER_DATA_DIR -ErrorAction SilentlyContinue } else { $env:VENCORD_USER_DATA_DIR = $oldA }
+        if ($null -eq $oldB) { Remove-Item Env:VENCORD_DEV_INSTALL -ErrorAction SilentlyContinue } else { $env:VENCORD_DEV_INSTALL = $oldB }
         Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
     }
 }

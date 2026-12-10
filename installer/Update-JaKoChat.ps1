@@ -11,7 +11,8 @@ param(
     [string]$InstallerCliUrl = 'https://github.com/Vencord/Installer/releases/latest/download/VencordInstallerCli.exe',
     [string]$DiscordRoot = (Join-Path $env:LOCALAPPDATA 'Discord'),
     [string]$MutexName = 'Local\JaKoChatUpdater',
-    [switch]$SkipInject
+    [switch]$SkipInject,
+    [switch]$SkipDiscord   # Discord の終了/起動をしない (テスト用)
 )
 
 $ErrorActionPreference = 'Stop'
@@ -144,6 +145,41 @@ function Test-Injected {
     return $false
 }
 
+function Stop-Discord {
+    $p = @(Get-Process -Name Discord -ErrorAction SilentlyContinue)
+    if ($p.Count -gt 0) {
+        $p | Stop-Process -Force -ErrorAction SilentlyContinue
+        $p | Wait-Process -Timeout 15 -ErrorAction SilentlyContinue
+        Start-Sleep -Seconds 1
+    }
+}
+
+function Clear-VencordEnv {
+    # CLI 用の環境変数が Discord に引き継がれないよう、確実に外す
+    foreach ($n in 'VENCORD_USER_DATA_DIR', 'VENCORD_DEV_INSTALL') {
+        if (Test-Path -LiteralPath ('Env:' + $n)) { Remove-Item -LiteralPath ('Env:' + $n) -ErrorAction SilentlyContinue }
+        if (Test-Path -LiteralPath ('Env:' + $n)) { throw ($n + ' を外せませんでした。') }
+    }
+}
+
+function Start-Discord {
+    Clear-VencordEnv
+    $u = Join-Path $env:LOCALAPPDATA 'Discord\Update.exe'
+    if (Test-Path -LiteralPath $u) { Start-Process -FilePath $u -ArgumentList '--processStart', 'Discord.exe' }
+}
+
+function Remove-CliUserData {
+    # CLI が再起動した Discord が作った settings / themes を消す (dist など他は消さない)
+    foreach ($n in 'settings', 'themes') {
+        $p = Join-Path $InstallRoot $n
+        for ($i = 0; $i -lt 3 -and (Test-Path -LiteralPath $p); $i++) {
+            try { Remove-Item -LiteralPath $p -Recurse -Force -ErrorAction Stop }
+            catch { Start-Sleep -Seconds 1 }
+        }
+        if (Test-Path -LiteralPath $p) { Write-Log ('could not remove: ' + $p) }
+    }
+}
+
 function Invoke-VencordCli([string[]]$CliArgs) {
     $work = Join-Path ([System.IO.Path]::GetTempPath()) ('JaKoChat-cli-' + [guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Force -Path $work | Out-Null
@@ -162,7 +198,11 @@ function Invoke-VencordCli([string[]]$CliArgs) {
         }
         return $p.ExitCode
     } finally {
-        $env:VENCORD_USER_DATA_DIR = $oldA; $env:VENCORD_DEV_INSTALL = $oldB
+        # CLI が Discord を再起動しているので、閉じてから settings / themes を消す
+        if (-not $SkipDiscord) { Stop-Discord }
+        Remove-CliUserData
+        if ($null -eq $oldA) { Remove-Item Env:VENCORD_USER_DATA_DIR -ErrorAction SilentlyContinue } else { $env:VENCORD_USER_DATA_DIR = $oldA }
+        if ($null -eq $oldB) { Remove-Item Env:VENCORD_DEV_INSTALL -ErrorAction SilentlyContinue } else { $env:VENCORD_DEV_INSTALL = $oldB }
         Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
     }
 }
@@ -171,14 +211,19 @@ function Update-Injection {
     if ($SkipInject) { return }
     if (-not (Test-Path -LiteralPath $DiscordRoot)) { return }
     if (Test-Injected) { return }
-    if (Get-Process -Name Discord -ErrorAction SilentlyContinue) {
+    if (-not $SkipDiscord -and (Get-Process -Name Discord -ErrorAction SilentlyContinue)) {
         Write-Log 'インジェクションが外れていますが Discord が起動中のため次回に回します。'
         return
     }
     Write-Log 'インジェクションが外れているため再インジェクションします。'
-    $code = Invoke-VencordCli @('-install', '-branch', 'stable')
-    if ((Test-Injected)) { Write-Log '再インジェクション完了。' }
-    else { Write-Log ('再インジェクションに失敗 (exit ' + $code + ')。') }
+    try {
+        $code = Invoke-VencordCli @('-install', '-branch', 'stable')
+        if ((Test-Injected)) { Write-Log '再インジェクション完了。' }
+        else { Write-Log ('再インジェクションに失敗 (exit ' + $code + ')。') }
+    } finally {
+        # CLI 後に Discord を閉じているので (もともと閉じていた)、正しい環境で起動し直す
+        if (-not $SkipDiscord) { try { Start-Discord } catch { Write-Log ('Discord 起動に失敗: ' + $_.Exception.Message) } }
+    }
 }
 
 # ---- main ----

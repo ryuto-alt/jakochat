@@ -68,7 +68,28 @@ function Stop-Discord {
     }
 }
 
+function Clear-VencordEnv {
+    # CLI 用の環境変数が Discord に引き継がれないよう、確実に外す
+    foreach ($n in 'VENCORD_USER_DATA_DIR', 'VENCORD_DEV_INSTALL') {
+        if (Test-Path -LiteralPath ('Env:' + $n)) { Remove-Item -LiteralPath ('Env:' + $n) -ErrorAction SilentlyContinue }
+        if (Test-Path -LiteralPath ('Env:' + $n)) { throw ($n + ' を外せませんでした。') }
+    }
+}
+
+function Remove-CliUserData {
+    # CLI が再起動した Discord が作った settings / themes を消す (dist など他は消さない)
+    foreach ($n in 'settings', 'themes') {
+        $p = Join-Path $InstallRoot $n
+        for ($i = 0; $i -lt 3 -and (Test-Path -LiteralPath $p); $i++) {
+            try { Remove-Item -LiteralPath $p -Recurse -Force -ErrorAction Stop }
+            catch { Start-Sleep -Seconds 1 }
+        }
+        if (Test-Path -LiteralPath $p) { Write-Log ('could not remove: ' + $p) }
+    }
+}
+
 function Start-Discord {
+    Clear-VencordEnv
     $u = Join-Path $env:LOCALAPPDATA 'Discord\Update.exe'
     if (Test-Path -LiteralPath $u) { Start-Process -FilePath $u -ArgumentList '--processStart', 'Discord.exe' }
 }
@@ -141,7 +162,11 @@ function Invoke-VencordCli([string[]]$CliArgs) {
         }
         return $p.ExitCode
     } finally {
-        $env:VENCORD_USER_DATA_DIR = $oldA; $env:VENCORD_DEV_INSTALL = $oldB
+        # CLI が Discord を再起動しているので、閉じてから settings / themes を消す
+        if (-not $SkipDiscord) { Stop-Discord }
+        Remove-CliUserData
+        if ($null -eq $oldA) { Remove-Item Env:VENCORD_USER_DATA_DIR -ErrorAction SilentlyContinue } else { $env:VENCORD_USER_DATA_DIR = $oldA }
+        if ($null -eq $oldB) { Remove-Item Env:VENCORD_DEV_INSTALL -ErrorAction SilentlyContinue } else { $env:VENCORD_DEV_INSTALL = $oldB }
         Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
     }
 }
