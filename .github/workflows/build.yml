@@ -35,7 +35,9 @@ jobs:
         run: git -C vencord apply --whitespace=nowarn ../repo/ci/vencord.patch
 
       - name: Copy plugin into Vencord
-        run: cp -r repo/plugin/jaKoChat vencord/src/userplugins/jaKoChat
+        run: |
+          mkdir -p vencord/src/userplugins
+          cp -r repo/plugin/jaKoChat vencord/src/userplugins/jaKoChat
 
       - name: Setup pnpm (version from Vencord's packageManager)
         uses: pnpm/action-setup@v4
