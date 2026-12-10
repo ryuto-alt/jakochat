@@ -1,0 +1,76 @@
+.vc-jakochat-accessory {
+    color: var(--text-muted);
+    margin-top: 0.5em;
+    font-style: italic;
+    font-weight: 400;
+    line-height: 1.2rem;
+    white-space: break-spaces;
+}
+
+.vc-jakochat-error {
+    color: var(--text-danger, #ed4245);
+}
+
+.vc-jakochat-accessory-icon {
+    margin-right: 0.25em;
+    vertical-align: text-bottom;
+}
+
+.vc-jakochat-dismiss {
+    all: unset;
+    cursor: pointer;
+    color: var(--text-link);
+}
+
+.vc-jakochat-dismiss:is(:hover, :focus) {
+    text-decoration: underline;
+}
+
+.vc-jakochat-chat-button {
+    scale: 1.085;
+}
+
+.vc-jakochat-on {
+    color: var(--green-360, #23a559);
+}
+
+.vc-jakochat-off {
+    color: var(--interactive-normal, #b5bac1);
+}
+
+.vc-jakochat-original {
+    display: block;
+    color: var(--text-muted);
+    margin-top: 0.25em;
+    font-size: 0.8125rem;
+    line-height: 1.1rem;
+    opacity: 0.85;
+    white-space: break-spaces;
+}
+
+.vc-jakochat-mark {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.25em;
+    margin-top: 0.25em;
+    font-size: 0.75rem;
+    line-height: 1rem;
+    color: var(--text-muted);
+    opacity: 0.8;
+}
+
+
+.vc-jakochat-meta {
+    font-size: 0.75rem;
+}
+
+.vc-jakochat-explain {
+    display: block;
+    font-style: normal;
+    font-size: 0.8125rem;
+}
+
+.vc-jakochat-dismiss:disabled {
+    cursor: default;
+    opacity: 0.5;
+}

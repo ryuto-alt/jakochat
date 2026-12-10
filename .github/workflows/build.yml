@@ -1,0 +1,133 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+  schedule:
+    # 20:00 UTC = 05:00 JST
+    - cron: "0 20 * * *"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout this repo
+        uses: actions/checkout@v4
+        with:
+          path: repo
+
+      - name: Checkout Vencord (main)
+        uses: actions/checkout@v4
+        with:
+          repository: Vendicated/Vencord
+          ref: main
+          path: vencord
+
+      - name: Apply Vencord patch
+        run: git -C vencord apply --whitespace=nowarn ../repo/ci/vencord.patch
+
+      - name: Copy plugin into Vencord
+        run: cp -r repo/plugin/jaKoChat vencord/src/userplugins/jaKoChat
+
+      - name: Setup pnpm (version from Vencord's packageManager)
+        uses: pnpm/action-setup@v4
+        with:
+          package_json_file: vencord/package.json
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Install Vencord dependencies
+        working-directory: vencord
+        run: pnpm install --frozen-lockfile
+
+      - name: Install plugin dependencies
+        working-directory: vencord/src/userplugins/jaKoChat
+        run: pnpm install --frozen-lockfile --ignore-workspace
+
+      - name: Test plugin helpers
+        working-directory: vencord/src/userplugins/jaKoChat
+        run: node test-utils.mjs
+
+      - name: Compute version
+        id: ver
+        run: |
+          vsha_full=$(git -C vencord rev-parse HEAD)
+          rsha_full=$(git -C repo rev-parse HEAD)
+          version="$(date -u +%Y.%m.%d)-$(git -C vencord rev-parse --short=7 HEAD)-$(git -C repo rev-parse --short=7 HEAD)"
+          echo "vencord_sha=$vsha_full" >> "$GITHUB_OUTPUT"
+          echo "repo_sha=$rsha_full" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "Version: $version"
+
+      - name: Stamp version and build
+        working-directory: vencord
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          printf '// CI overwrites this file with the real version string before building.\nexport const BUILD_VERSION = "%s";\n' "$VERSION" > src/userplugins/jaKoChat/buildVersion.ts
+          pnpm build
+
+      - name: Package dist
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p pkg
+          find vencord/dist -maxdepth 1 -type f ! -name '*.map' ! -name '*.LEGAL.txt' -exec cp {} pkg/ \;
+          printf '%s' "$VERSION" > pkg/jakochat-version.txt
+          for f in patcher.js preload.js renderer.js renderer.css jakochat-version.txt; do
+            test -s "pkg/$f" || { echo "missing $f"; exit 1; }
+          done
+          (cd pkg && zip -r ../jakochat-dist.zip .)
+          unzip -l jakochat-dist.zip
+          cat > build-info.json <<EOF
+          {"vencordSha":"${{ steps.ver.outputs.vencord_sha }}","repoSha":"${{ steps.ver.outputs.repo_sha }}","version":"$VERSION"}
+          EOF
+          cat build-info.json
+
+      - name: Decide whether to release
+        id: decide
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VENCORD_SHA: ${{ steps.ver.outputs.vencord_sha }}
+          REPO_SHA: ${{ steps.ver.outputs.repo_sha }}
+        run: |
+          mkdir -p prev
+          if gh release download --repo "$GITHUB_REPOSITORY" --pattern build-info.json --dir prev 2>/dev/null; then
+            prev_v=$(jq -r '.vencordSha // ""' prev/build-info.json)
+            prev_r=$(jq -r '.repoSha // ""' prev/build-info.json)
+            if [ "$prev_v" = "$VENCORD_SHA" ] && [ "$prev_r" = "$REPO_SHA" ]; then
+              echo "No changes since the latest release."
+              echo "release=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          else
+            echo "No previous build-info.json found; releasing."
+          fi
+          echo "release=true" >> "$GITHUB_OUTPUT"
+
+      - name: Create release
+        if: steps.decide.outputs.release == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          shopt -s nullglob
+          assets=(jakochat-dist.zip build-info.json repo/installer/*.ps1 repo/installer/*.cmd)
+          gh release create "v$VERSION" "${assets[@]}" \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "${{ steps.ver.outputs.repo_sha }}" \
+            --title "$VERSION" \
+            --notes "Vencord ${{ steps.ver.outputs.vencord_sha }} + JaKoChat ${{ steps.ver.outputs.repo_sha }}" \
+            --latest

@@ -1,0 +1,71 @@
+diff --git a/scripts/build/common.mjs b/scripts/build/common.mjs
+index 72ccd9eb..02bec2c5 100644
+--- a/scripts/build/common.mjs
++++ b/scripts/build/common.mjs
+@@ -254,6 +254,37 @@ export const gitRemotePlugin = {
+     }
+ };
+ 
++/**
++ * `import sounds from "ogg-dir://./sounds"` で、そのフォルダ内の *.ogg を全部
++ * { [ファイル名(拡張子なし)]: dataURL } として埋め込む。ファイルを足してもコード変更は不要。
++ * @type {import("esbuild").Plugin}
++ */
++export const oggDirPlugin = {
++    name: "ogg-dir-plugin",
++    setup: build => {
++        const filter = /^ogg-dir:\/\/.+$/;
++        build.onResolve({ filter }, args => ({
++            namespace: "ogg-dir",
++            path: join(args.resolveDir, args.path.slice("ogg-dir://".length))
++        }));
++        build.onLoad({ filter: /.*/, namespace: "ogg-dir" }, async ({ path }) => {
++            const files = (await readdir(path)).filter(f => f.toLowerCase().endsWith(".ogg")).sort();
++            const entries = [];
++            for (const f of files) {
++                const b64 = await readFile(join(path, f), "base64");
++                entries.push([f.replace(/\.ogg$/i, ""), `data:audio/ogg;base64,${b64}`]);
++            }
++            return {
++                contents: `export default ${JSON.stringify(Object.fromEntries(entries))}`,
++                loader: "js",
++                resolveDir: path,
++                watchDirs: [path],
++                watchFiles: files.map(f => join(path, f))
++            };
++        });
++    }
++};
++
+ /**
+  * @type {import("esbuild").Plugin}
+  */
+@@ -369,9 +400,11 @@ export const commonOpts = {
+     sourcemap: watch ? "inline" : "external",
+     legalComments: "linked",
+     banner,
+-    plugins: [fileUrlPlugin, gitHashPlugin, gitRemotePlugin, stylePlugin],
++    plugins: [oggDirPlugin, fileUrlPlugin, gitHashPlugin, gitRemotePlugin, stylePlugin],
+     external: ["~plugins", "~git-hash", "~git-remote", "/assets/*"],
+     inject: ["./scripts/build/inject/react.mjs"],
++    // userplugins/jaKoChat is a junction to the jakochat repo; resolve @api/* etc. with Vencord's tsconfig even for the real path
++    tsconfig: "./tsconfig.json",
+     jsx: "transform",
+     jsxFactory: "VencordCreateElement",
+     jsxFragment: "VencordFragment"
+diff --git a/src/modules.d.ts b/src/modules.d.ts
+index 8b72abfb..57dbd91a 100644
+--- a/src/modules.d.ts
++++ b/src/modules.d.ts
+@@ -42,6 +42,11 @@ declare module "file://*" {
+     export default content;
+ }
+ 
++declare module "ogg-dir://*" {
++    const sounds: Record<string, string>;
++    export default sounds;
++}
++
+ declare module "*.css";
+ 
+ declare module "*.css?managed" {
