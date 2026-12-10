@@ -239,3 +239,82 @@ export function buildFeedbackLine(i: FeedbackLogInput): string {
 export function feedbackKey(messageId: string, text: string, model: string) {
     return `${messageId}:${model}:${hashText(text)}`;
 }
+
+// ---------- names glossary (ja <-> ko) ----------
+
+export interface GlossaryEntry {
+    ja: string;
+    ko: string;
+}
+
+/** Parse "日本語=韓国語" entries separated by newline / comma / 、 / ; . Longest ja first. */
+export function parseGlossary(text: string | undefined | null): GlossaryEntry[] {
+    const out: GlossaryEntry[] = [];
+    for (const part of (text ?? "").split(/[\r\n,、，;；]+/)) {
+        const m = part.match(/^(.*?)(?:=|＝|→)(.*)$/);
+        if (!m) continue;
+        const ja = m[1].trim();
+        const ko = m[2].trim();
+        if (ja && ko) out.push({ ja, ko });
+    }
+    return out.sort((a, b) => [...b.ja].length - [...a.ja].length);
+}
+
+/** Katakana -> hiragana, 1:1 per UTF-16 unit so indices stay aligned with the original. */
+function foldKana(s: string) {
+    return s.replace(/[ァ-ヶ]/g, c => String.fromCharCode(c.charCodeAt(0) - 0x60));
+}
+
+function replaceEntries(text: string, entries: GlossaryEntry[]): string {
+    const folded = foldKana(text);
+    const keys = entries.map(e => foldKana(e.ja));
+    let out = "";
+    let i = 0;
+    while (i < text.length) {
+        let hit = -1;
+        for (let k = 0; k < entries.length; k++) {
+            if (keys[k] && folded.startsWith(keys[k], i)) { hit = k; break; }
+        }
+        if (hit === -1) {
+            out += text[i++];
+        } else {
+            out += entries[hit].ko;
+            i += keys[hit].length;
+        }
+    }
+    return out;
+}
+
+function hasJa(text: string, ja: string) {
+    return foldKana(text).includes(foldKana(ja));
+}
+
+/** Replace glossary Japanese names in a Japanese text with their Korean form. */
+export function applyGlossaryJa(text: string, entries: GlossaryEntry[]): string {
+    if (!entries.length || !text) return text;
+    return replaceEntries(text, entries);
+}
+
+/** Post-process a ja->ko translation. `missing` lists Korean names that are still absent from the result. */
+export function fixGlossaryKo(input: string, output: string, entries: GlossaryEntry[]): { text: string; missing: string[]; } {
+    let text = output;
+    const missing: string[] = [];
+    for (const e of entries) {
+        if (!hasJa(input, e.ja) && !input.includes(e.ko)) continue;
+        if (text.includes(e.ko)) continue;
+        text = replaceEntries(text, [e]);
+        if (!text.includes(e.ko)) missing.push(e.ko);
+    }
+    return { text, missing };
+}
+
+/** Post-process a ko->ja translation: put the Japanese name back where the Korean spelling was left. */
+export function fixGlossaryJa(input: string, output: string, entries: GlossaryEntry[]): string {
+    let text = output;
+    for (const e of entries) {
+        if (!input.includes(e.ko)) continue;
+        if (hasJa(text, e.ja)) continue;
+        text = text.split(e.ko).join(e.ja);
+    }
+    return text;
+}

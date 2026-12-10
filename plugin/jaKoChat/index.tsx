@@ -18,7 +18,7 @@ import { ChannelStore, ContextMenuApi, DraftType, GuildStore, Menu, MessageStore
 
 import { BUILD_VERSION } from "./buildVersion";
 import { buildExplainSystem, buildJaToKoSystem, buildKoToJaSystem, buildUserMessage, ContextLine, Gender, Relation } from "./prompts";
-import { buildFeedbackLine, buildResultLine, countTextLength, feedbackKey, hasLaughter, shouldLog, hashText, looksContaminated, makePrefetchKey, modelLabel, pickReceiveModel, PrefetchKey, prefetchKeyMatches, replaceChoseongReplies, stripAddedLaughter, stripNonText, throttleReady } from "./utils";
+import { applyGlossaryJa, fixGlossaryJa, fixGlossaryKo, GlossaryEntry, parseGlossary, buildFeedbackLine, buildResultLine, countTextLength, feedbackKey, hasLaughter, shouldLog, hashText, looksContaminated, makePrefetchKey, modelLabel, pickReceiveModel, PrefetchKey, prefetchKeyMatches, replaceChoseongReplies, stripAddedLaughter, stripNonText, throttleReady } from "./utils";
 
 const Native = VencordNative.pluginHelpers.JaKoChat as PluginNative<typeof import("./native")>;
 
@@ -88,6 +88,12 @@ const settings = definePluginSettings({
     customInstructions: {
         type: OptionType.STRING,
         description: "追加指示（やっているゲーム名、友達の呼び名など）",
+        default: ""
+    },
+    nameGlossary: {
+        type: OptionType.STRING,
+        description: "名前の辞書。1 行に 日本語=韓国語（例: ウォニ=워니）。翻訳で必ずこの表記を使います",
+        multiline: true,
         default: ""
     },
     bypassPrefix: {
@@ -237,21 +243,36 @@ async function callTranslate(system: string, user: string, model: string, qualit
     }
 }
 
+function getGlossary(): GlossaryEntry[] {
+    return parseGlossary(settings.store.nameGlossary);
+}
+
 function buildJaToKoRequest(text: string, channelId: string) {
+    const glossary = getGlossary();
     const system = buildJaToKoSystem({
         speechLevel: settings.store.speechLevel as any,
         slangLevel: settings.store.slangLevel as any,
         relation: getRelation(channelId),
         gender: getGender(channelId),
-        customInstructions: settings.store.customInstructions
+        customInstructions: settings.store.customInstructions,
+        glossary
     });
-    const user = buildUserMessage(text, getContext(channelId));
+    const context = getContext(channelId).map(c => ({ ...c, text: applyGlossaryJa(c.text, glossary) }));
+    const user = buildUserMessage(applyGlossaryJa(text, glossary), context);
     const model: string = settings.store.sendModel ?? "claude-sonnet-5-5";
-    return { system, user, model, key: makePrefetchKey(model, system, user) };
+    return { system, user, model, key: makePrefetchKey(model, system, user), original: text, glossary };
 }
 
-function translateJaToKo(req: ReturnType<typeof buildJaToKoRequest>, requestId?: string) {
-    return callTranslate(req.system, req.user, req.model, "fast", requestId);
+async function translateJaToKo(req: ReturnType<typeof buildJaToKoRequest>, requestId?: string): Promise<Result> {
+    const res = await callTranslate(req.system, req.user, req.model, "fast", requestId);
+    if (!res.ok || !req.glossary.length) return res;
+    const fixed = fixGlossaryKo(req.original, res.text, req.glossary);
+    if (!fixed.missing.length) return { ...res, text: fixed.text };
+    // one retry with an explicit requirement; never block sending
+    const system = `${req.system}\n\nThe translation must contain: ${fixed.missing.join(", ")}`;
+    const retry = await callTranslate(system, req.user, req.model, "fast");
+    if (!retry.ok) return { ...res, text: fixed.text };
+    return { ...retry, text: fixGlossaryKo(req.original, retry.text, req.glossary).text };
 }
 
 // ---------- prefetch while typing ----------
@@ -342,18 +363,21 @@ function onDraftChange(e: { channelId?: string; draft?: string; draftType?: numb
     prefetchTimers.set(channelId, setTimeout(() => startPrefetch(channelId, trimmed),PREFETCH_DELAY_MS));
 }
 
-function translateKoToJa(message: Message, model: string, context: ContextLine[]) {
-    const system = buildKoToJaSystem({ relation: getRelation(message.channel_id), gender: getGender(message.channel_id), customInstructions: settings.store.customInstructions });
-    return callTranslate(
+async function translateKoToJa(message: Message, model: string, context: ContextLine[]): Promise<Result> {
+    const glossary = getGlossary();
+    const system = buildKoToJaSystem({ relation: getRelation(message.channel_id), gender: getGender(message.channel_id), customInstructions: settings.store.customInstructions, glossary });
+    const res = await callTranslate(
         system,
         buildUserMessage(message.content, context),
         model,
         "accurate"
     );
+    if (!res.ok || !glossary.length) return res;
+    return { ...res, text: fixGlossaryJa(message.content, res.text, glossary) };
 }
 
 function explainKo(message: Message, model: string, context: ContextLine[]) {
-    const system = buildExplainSystem({ relation: getRelation(message.channel_id), gender: getGender(message.channel_id), customInstructions: settings.store.customInstructions });
+    const system = buildExplainSystem({ relation: getRelation(message.channel_id), gender: getGender(message.channel_id), customInstructions: settings.store.customInstructions, glossary: getGlossary() });
     return callTranslate(
         system,
         buildUserMessage(message.content, context),

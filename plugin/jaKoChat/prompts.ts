@@ -2,6 +2,8 @@
  * JaKoChat prompts
  */
 
+import type { GlossaryEntry } from "./utils";
+
 export type SpeechLevel = "banmal" | "jondaetmal";
 export type SlangLevel = "low" | "medium" | "high";
 export type Relation = "friend" | "partner";
@@ -13,6 +15,7 @@ export interface PromptOptions {
     relation: Relation;
     gender: Gender;
     customInstructions: string;
+    glossary?: GlossaryEntry[];
 }
 
 const SPEECH: Record<SpeechLevel, string> = {
@@ -74,6 +77,17 @@ function custom(text: string) {
     return t ? `\nAdditional notes from the user:\n${t}` : "";
 }
 
+/** One rule line (with leading "- ") for the names glossary; empty string when there is no glossary. */
+function glossaryRule(entries: GlossaryEntry[] | undefined, dir: "jaToKo" | "koToJa"): string {
+    if (!entries?.length) return "";
+    if (dir === "jaToKo") {
+        const list = entries.map(e => `${e.ja} → ${e.ko}`).join(", ");
+        return `\n- Names glossary — always write these exactly as given, never transliterate them differently or drop them: ${list}. Attach Korean particles and vocatives normally (e.g. ${entries[0].ko}가/${entries[0].ko}는/${entries[0].ko}야 as the sound requires). The message may already contain the Korean form; keep it as is.`;
+    }
+    const list = entries.map(e => `${e.ko} → ${e.ja}`).join(", ");
+    return `\n- Names glossary — always write these exactly as given in Japanese, never transliterate them differently or drop them: ${list}. Attach Japanese particles normally (e.g. ${entries[0].ja}が, ${entries[0].ja}は, ${entries[0].ja}ちゃん). Do not translate these names into other words.`;
+}
+
 const PARTNER_WORD: Record<Gender, string> = { female: "girlfriend", male: "boyfriend", unknown: "boyfriend/girlfriend" };
 
 function buildPartnerJaToKo(o: PromptOptions): string {
@@ -91,7 +105,7 @@ ${FORBID_ADDING}
 - 음슴체 (~함/~임/~음) is never used.
 - Match the energy: short stays short, deadpan stays deadpan. Never make it longer, more explanatory or more affectionate than the original.
 - Japanese net slang maps to the Korean feeling, not the literal meaning, using plain words: ガチ → 진짜, それな → 인정, 乙 → 수고했어, 無理 → 못 해/안 돼.
-- Use the official Korean name for well-known proper nouns; otherwise keep them as written. Keep people's names as written.
+- Use the official Korean name for well-known proper nouns; otherwise keep them as written. Keep people's names as written.${glossaryRule(o.glossary, "jaToKo")}
 ${COMMON_KEEP}
 - Before answering, check: would a Korean partner find this natural, warm and not like a friend's message or a translation? If not, rewrite it.
 
@@ -117,7 +131,7 @@ ${FORBID_ADDING}
 - Everyday talk (weather, commute, food, plans, worrying about the friend) is plain warm spoken Korean with no gamer slang.
 - Japanese net slang maps to the Korean feeling, not the literal meaning: 草/w/www/ワロタ → ㅋㅋㅋ (only because the Japanese has it), 神 → 미쳤다/갓, ガチ → 진짜, それな → 인정, おつ/乙 → 수고했어, 無理 → 에바/못 해, 詰んだ → 망했다.
 - Slang level: ${SLANG[o.slangLevel]}.
-- Game talk: use the terms Korean players actually use (딜, 탱, 힐, 궁, 핑, 랭겜, 솔랭, 캐리, 트롤, 던지다, etc.). Use the official Korean name for well-known game proper nouns; otherwise keep them as written. Keep people's names as written.
+- Game talk: use the terms Korean players actually use (딜, 탱, 힐, 궁, 핑, 랭겜, 솔랭, 캐리, 트롤, 던지다, etc.). Use the official Korean name for well-known game proper nouns; otherwise keep them as written. Keep people's names as written.${glossaryRule(o.glossary, "jaToKo")}
 ${COMMON_KEEP}
 - Before answering, check: would a Korean adult find this natural to receive from a friend? If it sounds like a middle schooler or a translator, rewrite it.
 
@@ -130,7 +144,7 @@ export function buildJaToKoSystem(o: PromptOptions): string {
     return o.relation === "partner" ? buildPartnerJaToKo(o) : buildFriendJaToKo(o);
 }
 
-type Basic = Pick<PromptOptions, "customInstructions" | "relation" | "gender">;
+type Basic = Pick<PromptOptions, "customInstructions" | "relation" | "gender" | "glossary">;
 
 const SENDER: Record<Gender, string> = {
     female: "- The sender is a woman. Translate her first person as 私 or あたし, or drop it as Japanese usually does; never 俺/僕/オレ. Use natural casual endings a Japanese woman would use in chat (〜だよ, 〜ね, 〜よ, 〜かな). Don't overdo feminine endings like 〜わ/〜かしら.",
@@ -153,7 +167,7 @@ Rules:
 ${SENDER[o.gender]}
 ${SENDER_VOICE}
 - Keep Discord mentions, custom emoji, emoji, URLs and code exactly as they are. Preserve line breaks.
-- If a word is slang a Japanese person likely would not know and the translation cannot carry it, add one short note on a final line starting with "※". At most one note; usually none.
+- If a word is slang a Japanese person likely would not know and the translation cannot carry it, add one short note on a final line starting with "※". At most one note; usually none.${glossaryRule(o.glossary, "koToJa")}
 - The recent conversation, if given, is only context. Translate only the text inside <message>.
 ${custom(o.customInstructions)}`;
 }
@@ -169,7 +183,7 @@ For each notable expression in the message — slang, abbreviations (초성), te
 Rules:
 - Format each item as 「・<表現>：<説明>」. At most 5 items, each at most 2 short sentences. Skip ordinary words.
 - If nothing is worth explaining, output only 「特に注意する表現はありません」.
-- Output only the list. No greeting, no summary.
+- Output only the list. No greeting, no summary.${glossaryRule(o.glossary, "koToJa").replace(/^\n- Names glossary — always write these exactly as given in Japanese, never transliterate them differently or drop them:/, "\n- Names glossary — these are people's names; refer to them exactly as given in Japanese and never explain them as words:")}
 ${SENDER[o.gender]}
 ${SENDER_VOICE}
 - The recent conversation, if given, is only context. Explain only the text inside <message>.

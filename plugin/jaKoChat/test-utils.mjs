@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { buildExplainSystem, buildJaToKoSystem, buildKoToJaSystem } from "./prompts.ts";
-import { makePrefetchKey, prefetchKeyMatches, throttleReady, countTextLength, hasLaughter, hashText, pickReceiveModel, replaceChoseongReplies, stripAddedLaughter, stripNonText, sanitizeOutput, looksContaminated, shouldLog, logFileName, buildResultLine, buildFeedbackLine, feedbackKey } from "./utils.ts";
+import { parseGlossary, applyGlossaryJa, fixGlossaryKo, fixGlossaryJa, makePrefetchKey, prefetchKeyMatches, throttleReady, countTextLength, hasLaughter, hashText, pickReceiveModel, replaceChoseongReplies, stripAddedLaughter, stripNonText, sanitizeOutput, looksContaminated, shouldLog, logFileName, buildResultLine, buildFeedbackLine, feedbackKey } from "./utils.ts";
 const a = n => "가".repeat(n);
 const pick = n => pickReceiveModel(countTextLength(a(n)), 40);
 for (const n of [0, 1, 9, 10, 39]) assert.equal(pick(n), "claude-sonnet-5-5");
@@ -92,3 +92,39 @@ assert.equal(feedbackKey("m1", "a", "x"), feedbackKey("m1", "a", "x"));
 assert.notEqual(feedbackKey("m1", "a", "x"), feedbackKey("m1", "b", "x"));
 assert.notEqual(feedbackKey("m1", "a", "x"), feedbackKey("m2", "a", "x"));
 console.log("all ok");
+
+// ---------- glossary ----------
+{
+    const ent = parseGlossary("ウォニ=워니");
+    assert.deepEqual(ent, [{ ja: "ウォニ", ko: "워니" }]);
+    assert.deepEqual(parseGlossary(""), []);
+    assert.deepEqual(parseGlossary(undefined), []);
+    assert.deepEqual(parseGlossary("ウォニ→워니"), [{ ja: "ウォニ", ko: "워니" }]);
+    assert.deepEqual(parseGlossary("あ=가\nいい=나나,ううう=다다、えええええ=라;お=마"), [
+        { ja: "えええええ", ko: "라" }, { ja: "ううう", ko: "다다" }, { ja: "いい", ko: "나나" }, { ja: "あ", ko: "가" }, { ja: "お", ko: "마" }
+    ]);
+    assert.deepEqual(parseGlossary("=워니\nウォニ=\nただの文\n  ウォニ = 워니  "), [{ ja: "ウォニ", ko: "워니" }]);
+
+    assert.equal(applyGlossaryJa("ウォニ、今日なにしてた？", ent), "워니、今日なにしてた？");
+    assert.equal(applyGlossaryJa("うぉに、おはよ", ent), "워니、おはよ");
+    assert.equal(applyGlossaryJa("ウォニちゃんとウォニ", ent), "워니ちゃんと워니");
+    assert.equal(applyGlossaryJa("ウォニ", []), "ウォニ");
+    assert.equal(applyGlossaryJa("ありがとう", ent), "ありがとう");
+    const two = parseGlossary("ウォニ=워니\nウォニヤ=워니야");
+    assert.equal(applyGlossaryJa("ウォニヤ！", two), "워니야！");
+
+    assert.deepEqual(fixGlossaryKo("ウォニ、おはよ", "우오니, 좋은 아침", ent), { text: "우오니, 좋은 아침", missing: ["워니"] });
+    assert.deepEqual(fixGlossaryKo("ウォニ、おはよ", "ウォニ, 좋은 아침", ent), { text: "워니, 좋은 아침", missing: [] });
+    assert.deepEqual(fixGlossaryKo("ウォニ、おはよ", "うぉに야 좋은 아침", ent), { text: "워니야 좋은 아침", missing: [] });
+    assert.deepEqual(fixGlossaryKo("ウォニ、おはよ", "워니야 좋은 아침", ent), { text: "워니야 좋은 아침", missing: [] });
+    assert.deepEqual(fixGlossaryKo("워니、おはよ", "ウォニ 좋은 아침", ent), { text: "워니 좋은 아침", missing: [] });
+    assert.deepEqual(fixGlossaryKo("おはよ", "좋은 아침", ent), { text: "좋은 아침", missing: [] });
+    assert.deepEqual(fixGlossaryKo("ウォニ、おはよ", "좋은 아침", []), { text: "좋은 아침", missing: [] });
+
+    assert.equal(fixGlossaryJa("워니가 왔어", "워니が来たよ", ent), "ウォニが来たよ");
+    assert.equal(fixGlossaryJa("워니가 왔어", "ウォニが来たよ", ent), "ウォニが来たよ");
+    assert.equal(fixGlossaryJa("워니가 왔어", "うぉにが来たよ", ent), "うぉにが来たよ");
+    assert.equal(fixGlossaryJa("안녕", "こんにちは", ent), "こんにちは");
+    assert.equal(fixGlossaryJa("워니가 왔어", "워니が来たよ", []), "워니が来たよ");
+}
+console.log("glossary ok");
