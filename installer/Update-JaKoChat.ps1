@@ -192,7 +192,9 @@ function Invoke-VencordCli([string[]]$CliArgs) {
         $so = Join-Path $work 'out.txt'; $se = Join-Path $work 'err.txt'
         $p = Start-Process -FilePath $exe -ArgumentList $CliArgs -WorkingDirectory $work -PassThru -WindowStyle Hidden `
             -RedirectStandardOutput $so -RedirectStandardError $se
+        $null = $p.Handle  # Windows PowerShell 5.1: Handle を参照しないと ExitCode が空になる
         if (-not $p.WaitForExit(180000)) { try { $p.Kill() } catch {}; throw 'VencordInstallerCli がタイムアウトしました。' }
+        $p.WaitForExit()
         foreach ($f in $so, $se) {
             if (Test-Path -LiteralPath $f) { Write-Log ('cli: ' + (([System.IO.File]::ReadAllText($f)).Trim())) }
         }

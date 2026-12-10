@@ -63,7 +63,9 @@ function Invoke-VencordCli([string[]]$CliArgs) {
         $so = Join-Path $work 'out.txt'; $se = Join-Path $work 'err.txt'
         $p = Start-Process -FilePath $exe -ArgumentList $CliArgs -WorkingDirectory $work -PassThru -WindowStyle Hidden `
             -RedirectStandardOutput $so -RedirectStandardError $se
+        $null = $p.Handle  # Windows PowerShell 5.1: Handle を参照しないと ExitCode が空になる
         if (-not $p.WaitForExit(180000)) { try { $p.Kill() } catch {}; throw 'VencordInstallerCli がタイムアウトしました。' }
+        $p.WaitForExit()
         return $p.ExitCode
     } finally {
         # CLI が Discord を再起動している場合があるので、閉じてから環境変数を戻す
@@ -118,7 +120,8 @@ function Main {
             Show-Msg ("Discord からの取り外しに失敗しました。ネットワークを確認してもう一度実行してください。`n(" + $_.Exception.Message + ')') 'Error'
             return 1
         }
-        if ($code -ne 0 -or (Test-StillInjected)) {
+        # 成否は実際の状態で判定する (終了コードは空のことがある)
+        if (Test-StillInjected) {
             Show-Msg ("Discord からの取り外しが完了しませんでした (終了コード $code)。`nファイルは削除せずに残しています。Discord を一度終了してからもう一度実行してください。") 'Error'
             if (-not $SkipDiscord) { Start-Discord }
             return 1
