@@ -14,11 +14,11 @@ import { classes } from "@utils/misc";
 import { relaunch } from "@utils/native";
 import definePlugin, { IconComponent, OptionType, PluginNative } from "@utils/types";
 import { Message } from "@vencord/discord-types";
-import { ContextMenuApi, DraftType, Menu, MessageStore, Parser, showToast, UserStore, useEffect, useState } from "@webpack/common";
+import { ChannelStore, ContextMenuApi, DraftType, GuildStore, Menu, MessageStore, Parser, showToast, UserStore, useEffect, useState } from "@webpack/common";
 
 import { BUILD_VERSION } from "./buildVersion";
 import { buildExplainSystem, buildJaToKoSystem, buildKoToJaSystem, buildUserMessage, ContextLine, Gender, Relation } from "./prompts";
-import { countTextLength, hasLaughter, hashText, looksContaminated, makePrefetchKey, modelLabel, pickReceiveModel, PrefetchKey, prefetchKeyMatches, replaceChoseongReplies, stripAddedLaughter, stripNonText, throttleReady } from "./utils";
+import { buildFeedbackLine, buildResultLine, countTextLength, feedbackKey, hasLaughter, shouldLog, hashText, looksContaminated, makePrefetchKey, modelLabel, pickReceiveModel, PrefetchKey, prefetchKeyMatches, replaceChoseongReplies, stripAddedLaughter, stripNonText, throttleReady } from "./utils";
 
 const Native = VencordNative.pluginHelpers.JaKoChat as PluginNative<typeof import("./native")>;
 
@@ -107,6 +107,11 @@ const settings = definePluginSettings({
             { label: "友達", value: "friend", default: true },
             { label: "恋人", value: "partner" }
         ]
+    },
+    logConversations: {
+        type: OptionType.BOOLEAN,
+        description: "受信した韓国語と日本語訳を、翻訳改善のためにこのPCに記録する（外部には送信しない）",
+        default: false
     },
     enabledChannels: {
         type: OptionType.CUSTOM,
@@ -337,24 +342,96 @@ function onDraftChange(e: { channelId?: string; draft?: string; draftType?: numb
     prefetchTimers.set(channelId, setTimeout(() => startPrefetch(channelId, trimmed),PREFETCH_DELAY_MS));
 }
 
-function translateKoToJa(message: Message, model: string) {
+function translateKoToJa(message: Message, model: string, context: ContextLine[]) {
     const system = buildKoToJaSystem({ relation: getRelation(message.channel_id), gender: getGender(message.channel_id), customInstructions: settings.store.customInstructions });
     return callTranslate(
         system,
-        buildUserMessage(message.content, getContext(message.channel_id, message.id)),
+        buildUserMessage(message.content, context),
         model,
         "accurate"
     );
 }
 
-function explainKo(message: Message, model: string) {
+function explainKo(message: Message, model: string, context: ContextLine[]) {
     const system = buildExplainSystem({ relation: getRelation(message.channel_id), gender: getGender(message.channel_id), customInstructions: settings.store.customInstructions });
     return callTranslate(
         system,
-        buildUserMessage(message.content, getContext(message.channel_id, message.id)),
+        buildUserMessage(message.content, context),
         model,
         "accurate"
     );
+}
+
+// ---------- local conversation log (opt-in) ----------
+
+function isLogOn() {
+    return shouldLog(settings.store.logConversations);
+}
+
+function describeChannel(channelId: string): string | undefined {
+    try {
+        const ch: any = ChannelStore.getChannel(channelId);
+        if (!ch) return undefined;
+        if (ch.guild_id) {
+            const guild = (GuildStore as any).getGuild?.(ch.guild_id)?.name;
+            return [guild, ch.name && `#${ch.name}`].filter(Boolean).join(" ") || undefined;
+        }
+        if (ch.name) return ch.name;
+        const names = ((ch.recipients as string[] | undefined) ?? [])
+            .map(id => UserStore.getUser(id))
+            .filter(Boolean)
+            .map((u: any) => u.globalName || u.username);
+        return names.join(", ") || undefined;
+    } catch {
+        return undefined;
+    }
+}
+
+function writeLog(line: string) {
+    Native.appendLog(line).catch(() => { });
+}
+
+function logResult(kind: Kind, trigger: LogTrigger, message: Message, content: string, context: ContextLine[], model: string, relation: Relation, gender: Gender, result: Result) {
+    if (!isLogOn()) return;
+    try {
+        writeLog(buildResultLine({
+            kind,
+            trigger,
+            channelId: message.channel_id,
+            channelName: describeChannel(message.channel_id),
+            messageId: message.id,
+            messageTimestamp: message.timestamp ? new Date(message.timestamp as any).toISOString() : undefined,
+            sender: (message.author as any)?.globalName || message.author?.username,
+            original: content,
+            context,
+            relation,
+            gender,
+            model,
+            buildVersion: BUILD_VERSION,
+            result
+        }));
+    } catch { }
+}
+
+const reportedBad = new Set<string>();
+
+function reportBadTranslation(message: Message, entry: CacheEntry) {
+    if (!isLogOn()) return;
+    const key = feedbackKey(message.id, entry.text, entry.model);
+    if (reportedBad.has(key)) return;
+    reportedBad.add(key);
+    try {
+        writeLog(buildFeedbackLine({
+            channelId: message.channel_id,
+            channelName: describeChannel(message.channel_id),
+            messageId: message.id,
+            messageTimestamp: message.timestamp ? new Date(message.timestamp as any).toISOString() : undefined,
+            text: entry.text,
+            model: entry.model
+        }));
+    } catch { }
+    showToast({ text: "変な訳として記録しました", variant: "default" });
+    notify(message.id);
 }
 
 /** The failed cancel keeps the draft in the box (shouldClear:false); only re-insert if it is actually gone. */
@@ -445,7 +522,7 @@ const TranslateIcon: IconComponent = ({ height = 20, width = 20, className }) =>
 // ---------- chat bar ----------
 
 const JaKoChatBarButton: ChatBarButtonFactory = ({ channel, isMainChat }) => {
-    settings.use(["enabledChannels", "relations", "defaultRelation", "genders", "autoChannels"]);
+    settings.use(["enabledChannels", "relations", "defaultRelation", "genders", "autoChannels", "logConversations"]);
     if (!isMainChat) return null;
 
     const enabled = isChannelEnabled(channel.id);
@@ -492,6 +569,15 @@ const JaKoChatBarButton: ChatBarButtonFactory = ({ channel, isMainChat }) => {
                             />
                         ))}
                     </Menu.MenuGroup>
+                    {shouldLog(settings.store.logConversations) && (
+                        <Menu.MenuGroup>
+                            <Menu.MenuItem
+                                id="jakochat-open-log-folder"
+                                label="会話ログのフォルダを開く"
+                                action={() => { Native.openLogFolder().catch(() => { }); }}
+                            />
+                        </Menu.MenuGroup>
+                    )}
                 </Menu.Menu>
             ))}
         >
@@ -515,6 +601,7 @@ interface CacheEntry {
 }
 
 type Kind = "tr" | "ex";
+type LogTrigger = "manual" | "auto" | "retranslate" | "popover";
 
 function createCache(dsKey: string, max: number) {
     // messageId -> entry. Insertion-ordered; oldest are evicted first.
@@ -595,7 +682,7 @@ function resolveReceiveModel(content: string): string {
     return pickReceiveModel(countTextLength(content), Number.isFinite(longMin) ? longMin : 40);
 }
 
-function request(kind: Kind, message: Message, force = false): Promise<void> {
+function request(kind: Kind, message: Message, force = false, trigger: LogTrigger = "manual"): Promise<void> {
     const id = message.id;
     if (kind === "tr") hidden.delete(id);
     else exShown.add(id);
@@ -615,7 +702,9 @@ function request(kind: Kind, message: Message, force = false): Promise<void> {
     const relation = getRelation(message.channel_id);
     const gender = getGender(message.channel_id);
     const p = (async () => {
-        const res = await (kind === "tr" ? translateKoToJa : explainKo)(message, model);
+        const context = getContext(message.channel_id, message.id);
+        const res = await (kind === "tr" ? translateKoToJa : explainKo)(message, model, context);
+        logResult(kind, trigger, message, content, context, model, relation, gender, res);
         if (res.ok) {
             caches[kind].save(id, { hash: hashText(content), text: res.text, model, relation, gender });
             setView(kind, id, undefined);
@@ -637,7 +726,7 @@ function pumpAuto() {
     while (autoRunning < AUTO_MAX_CONCURRENT && autoQueue.length) {
         const message = autoQueue.shift()!;
         autoRunning++;
-        void request("tr", message).finally(() => {
+        void request("tr", message, false, "auto").finally(() => {
             autoRunning--;
             pumpAuto();
         });
@@ -646,8 +735,7 @@ function pumpAuto() {
 
 function enqueueAuto(message: Message) {
     autoRequested.add(message.id);
-    autoQueue.push(message);
-    pumpAuto();
+    autoQueue.push(message);    pumpAuto();
 }
 
 function toggleExplanation(message: Message) {
@@ -674,7 +762,7 @@ function JaKoAccessory({ message }: { message: Message; }) {
         };
     }, [message.id]);
 
-    settings.use(["autoChannels", "relations", "genders", "defaultRelation"]);
+    settings.use(["autoChannels", "relations", "genders", "defaultRelation", "logConversations"]);
     const autoOn = isAutoOn(message.channel_id) && cachesLoaded;
 
     useEffect(() => {
@@ -699,6 +787,11 @@ function JaKoAccessory({ message }: { message: Message; }) {
 
     const btn = (label: string, onClick: () => void, disabled = false) =>
         <button className={cl("dismiss")} disabled={disabled} onClick={onClick}>{label}</button>;
+    const logOn = settings.store.logConversations === true;
+    const alreadyBad = !!trEntry && reportedBad.has(feedbackKey(id, trEntry.text, trEntry.model));
+    const badBtn = logOn && trEntry
+        ? <>{btn(alreadyBad ? "記録済み" : "変な訳", () => reportBadTranslation(message, trEntry), alreadyBad)} </>
+        : null;
     const explainBtn = btn(exShown.has(id) && exEntry ? "解説を隠す" : "解説", () => toggleExplanation(message), !!exState);
 
     let main: React.ReactNode = null;
@@ -716,7 +809,7 @@ function JaKoAccessory({ message }: { message: Message; }) {
                 <TranslateIcon width={16} height={16} className={cl("accessory-icon")} />
                 {Parser.parse(trEntry.text)}<br />
                 <span className={cl("meta")}>
-                    （日本語訳 · {modelLabel(trEntry.model)} - {btn("訳し直す", () => void request("tr", message, true))} {explainBtn} {btn("閉じる", () => { hidden.add(id); notify(id); })}）
+                    （日本語訳 · {modelLabel(trEntry.model)} - {btn("訳し直す", () => void request("tr", message, true, "retranslate"))} {explainBtn} {badBtn}{btn("閉じる", () => { hidden.add(id); notify(id); })}）
                 </span>
             </span>
         );
@@ -794,7 +887,7 @@ export default definePlugin({
             return {
                 label: "日本語訳",
                 icon: TranslateIcon,
-                onClick: () => void request("tr", message)
+                onClick: () => void request("tr", message, false, "popover")
             };
         }
     },

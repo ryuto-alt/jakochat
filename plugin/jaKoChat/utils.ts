@@ -142,3 +142,100 @@ export function sanitizeOutput(raw: string): string {
     }
     return text;
 }
+
+// ---------- local conversation log (JSONL) ----------
+
+/** The log is written only when the setting is explicitly true. */
+export function shouldLog(enabled: unknown): boolean {
+    return enabled === true;
+}
+
+function pad2(n: number) {
+    return String(n).padStart(2, "0");
+}
+
+/** `YYYY-MM.jsonl` using the local time of `ts` (ISO string or Date). Falls back to the current time when `ts` is invalid. */
+export function logFileName(ts: string | Date | undefined): string {
+    let d = ts instanceof Date ? ts : new Date(ts ?? NaN);
+    if (Number.isNaN(d.getTime())) d = new Date();
+    return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}.jsonl`;
+}
+
+export interface LogContextLine {
+    name: string;
+    text: string;
+}
+
+export interface ResultLogInput {
+    ts?: Date;
+    kind: "tr" | "ex";
+    trigger: "manual" | "auto" | "retranslate" | "popover";
+    channelId: string;
+    channelName?: string;
+    messageId: string;
+    messageTimestamp?: string;
+    sender?: string;
+    original: string;
+    context: LogContextLine[];
+    relation: string;
+    gender: string;
+    model: string;
+    buildVersion: string;
+    result: { ok: true; text: string; timing?: unknown; } | { ok: false; error: string; };
+}
+
+export interface FeedbackLogInput {
+    ts?: Date;
+    channelId: string;
+    channelName?: string;
+    messageId: string;
+    messageTimestamp?: string;
+    text: string;
+    model: string;
+}
+
+/** One JSONL line (no trailing newline) for a finished translation / explanation. */
+export function buildResultLine(i: ResultLogInput): string {
+    const r = i.result;
+    return JSON.stringify({
+        ts: (i.ts ?? new Date()).toISOString(),
+        type: "result",
+        channelId: i.channelId,
+        channelName: i.channelName || undefined,
+        messageId: i.messageId,
+        messageTimestamp: i.messageTimestamp,
+        kind: i.kind,
+        trigger: i.trigger,
+        sender: i.sender || undefined,
+        original: i.original,
+        context: i.context,
+        relation: i.relation,
+        gender: i.gender,
+        model: i.model,
+        ok: r.ok,
+        output: r.ok ? r.text : undefined,
+        error: r.ok ? undefined : r.error,
+        timing: r.ok ? r.timing : undefined,
+        buildVersion: i.buildVersion
+    });
+}
+
+/** One JSONL line (no trailing newline) for a "bad translation" report. */
+export function buildFeedbackLine(i: FeedbackLogInput): string {
+    return JSON.stringify({
+        ts: (i.ts ?? new Date()).toISOString(),
+        type: "feedback",
+        channelId: i.channelId,
+        channelName: i.channelName || undefined,
+        messageId: i.messageId,
+        messageTimestamp: i.messageTimestamp,
+        verdict: "bad",
+        text: i.text,
+        model: i.model
+    });
+}
+
+/** Key identifying "this translation of this message", so a report is recorded only once. */
+export function feedbackKey(messageId: string, text: string, model: string) {
+    return `${messageId}:${model}:${hashText(text)}`;
+}

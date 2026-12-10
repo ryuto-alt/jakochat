@@ -4,11 +4,12 @@
 
 import Anthropic from "@anthropic-ai/sdk";
 import { spawn } from "child_process";
-import { IpcMainInvokeEvent } from "electron";
-import { readFile } from "fs/promises";
+import { DATA_DIR } from "@main/utils/constants";
+import { IpcMainInvokeEvent, shell } from "electron";
+import { appendFile, mkdir, readFile } from "fs/promises";
 import { join } from "path";
 
-import { sanitizeOutput } from "./utils";
+import { logFileName, sanitizeOutput } from "./utils";
 
 export interface TranslateRequest {
     backend: "api" | "claudeCode";
@@ -222,6 +223,32 @@ export async function getInstalledVersion(_: IpcMainInvokeEvent): Promise<string
     } catch {
         return null;
     }
+}
+
+// ---------- local conversation log ----------
+
+const LOG_DIR = join(DATA_DIR, "JaKoChat-logs");
+let logChain: Promise<void> = Promise.resolve();
+
+/** Appends one JSONL line to <DATA_DIR>/JaKoChat-logs/YYYY-MM.jsonl. Writes are serialized; failures are swallowed. */
+export function appendLog(_: IpcMainInvokeEvent, line: string): Promise<void> {
+    if (typeof line !== "string" || !line) return Promise.resolve();
+    logChain = logChain.then(async () => {
+        try {
+            let ts: string | undefined;
+            try { ts = JSON.parse(line)?.ts; } catch { }
+            await mkdir(LOG_DIR, { recursive: true });
+            await appendFile(join(LOG_DIR, logFileName(ts)), line.replace(/[\r\n]+/g, " ") + "\n", "utf-8");
+        } catch { }
+    });
+    return logChain;
+}
+
+export async function openLogFolder(_: IpcMainInvokeEvent): Promise<void> {
+    try {
+        await mkdir(LOG_DIR, { recursive: true });
+        await shell.openPath(LOG_DIR);
+    } catch { }
 }
 
 export function cancel(_: IpcMainInvokeEvent, requestId: string) {
