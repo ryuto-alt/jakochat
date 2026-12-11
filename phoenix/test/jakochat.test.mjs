@@ -384,7 +384,8 @@ describe("composer button and menus", () => {
         p.registrations.composer.opts.onPress({ channelId: CHANNEL, currentUserId: ME, reply: () => "" });
         await tick();
         const labels = p.calls.chooses[0].options;
-        assert.equal(labels.length, 4);
+        assert.equal(labels.length, 5);
+        assert.equal(labels.at(-1), "別の会話を選ぶ…");
         assert.ok(labels.some(l => l.includes("自動翻訳")));
         assert.ok(labels.some(l => l.includes("相手との関係")));
         assert.ok(labels.some(l => l.includes("相手の性別")));
@@ -392,7 +393,7 @@ describe("composer button and menus", () => {
         const q = loadPlugin({ settings: { logConversations: true }, choose: () => -1 });
         q.registrations.composer.opts.onPress({ channelId: CHANNEL, currentUserId: ME, reply: () => "" });
         await tick();
-        assert.equal(q.calls.chooses[0].options.at(-1), "ログを見る");
+        assert.equal(q.calls.chooses[0].options.at(-2), "ログを見る");
     });
 
     it("the channel context-menu action toggles state and relabels", () => {
@@ -446,6 +447,186 @@ describe("composer button and menus", () => {
         const p = loadPlugin({ storage: channelOn() });
         p.trAccessory.opts.render(p.ctx(koMessage("1000000000000000301", "hello")));
         assert.equal(p.registrations.composer.updates.at(-1).tint, 0xff5865f2);
+    });
+});
+
+describe("desktop Phoenix contexts (messageId only, read from Phoenix's cache)", () => {
+    const pad = id => id.padStart(20, "0");
+    /** A stub of phoenix.stores.sql over the cache tables. */
+    function fakeStore({ messages = [], channels = [], users = [] } = {}) {
+        return (query, args) => {
+            const [a] = args;
+            if (/from messages where k like \? limit 1/.test(query)) {
+                const m = messages.find(x => a === `%:${pad(x.id)}`);
+                return m ? [{ v: JSON.stringify(m) }] : [];
+            }
+            if (/from messages where k like \? order by k desc/.test(query)) {
+                const ch = a.split(":")[0];
+                return messages.filter(x => pad(x.channel_id) === ch).reverse().map(x => ({ v: JSON.stringify(x) }));
+            }
+            if (/from channels where k like/.test(query)) {
+                const c = channels.find(x => a === `%:${pad(x.id)}`);
+                return c ? [{ v: JSON.stringify(c) }] : [];
+            }
+            if (/from users where k = \?/.test(query)) {
+                const u = users.find(x => a === pad(x.id));
+                return u ? [{ v: JSON.stringify(u) }] : [];
+            }
+            return [];
+        };
+    }
+    const DM = "1000000000000000800";
+    const dmRow = { id: DM, type: 1, recipients: [], recipient_ids: [OTHER] };
+    const otherUser = { id: OTHER, username: "tester", global_name: "テスター" };
+
+    it("an accessory render with only messageId loads the message and shows its cached translation", async () => {
+        const msg = koMessage("1000000000000000601", "안녕 오늘 뭐해?", { channel_id: DM });
+        const entry = { hash: hashText(msg.content), text: "保存済みの訳", model: "claude-opus-5-5", relation: "friend", gender: "unknown" };
+        const p = loadPlugin({ storage: { "cache:tr": [[msg.id, entry]] }, sql: fakeStore({ messages: [msg] }) });
+        const r = p.trAccessory.opts.render(p.desktopCtx(msg));
+        assert.equal(typeof r.then, "function");
+        const out = await r;
+        assert.match(out.text, /^保存済みの訳\n（日本語訳 · Opus）/);
+        assert.equal(p.calls.sql[0].args[0], `%:${pad(msg.id)}`);
+        // loaded once; the second draw is synchronous from memory
+        const again = p.trAccessory.opts.render(p.desktopCtx(msg));
+        assert.equal(typeof again.then, "undefined");
+        assert.match(again.text, /保存済みの訳/);
+        assert.equal(p.calls.sql.filter(s => /from messages/.test(s.query)).length, 1);
+    });
+
+    it("messages from before Discord started are auto-translated in an auto channel", async () => {
+        const msg = koMessage("1000000000000000602", "안녕 오늘 뭐해?", { channel_id: DM });
+        const p = loadPlugin({ storage: channelOn({ auto: [DM] }), sql: fakeStore({ messages: [msg] }), fetch: () => apiOk("こんにちは") });
+        assert.equal(await p.trAccessory.opts.render(p.desktopCtx(msg)), "翻訳中…");
+        await tick();
+        assert.equal(p.calls.fetch.length, 1);
+        assert.match((await p.trAccessory.opts.render(p.desktopCtx(msg))).text, /^こんにちは/);
+        // the explanation accessory resolves the same message
+        assert.equal(await p.exAccessory.opts.render(p.desktopCtx(msg)), null);
+    });
+
+    it("a message missing from the store renders nothing; a gateway message is found without a query", async () => {
+        const p = loadPlugin({ sql: fakeStore() });
+        assert.equal(await p.trAccessory.opts.render({ messageId: "999", channelId: null, currentUserId: null, reply: () => "" }), null);
+        const live = koMessage("1000000000000000603", "안녕");
+        p.emit("messageCreate", live);
+        const before = p.calls.sql.length;
+        assert.equal(await p.trAccessory.opts.render(p.desktopCtx(live)), null); // auto off, nothing cached
+        assert.equal(p.calls.sql.length, before);
+    });
+
+    it("isOwn uses discord.me() when ctx.currentUserId is null", async () => {
+        const mine = koMessage("1000000000000000604", "내일 같이 게임하자", { channel_id: DM, author: { id: ME, username: "me" } });
+        const p = loadPlugin({ storage: channelOn({ auto: [DM] }), sql: fakeStore({ messages: [mine] }), fetch: () => apiOk("x") });
+        // an own Korean message must not be treated as incoming (no translation request)
+        assert.equal(await p.trAccessory.opts.render(p.desktopCtx(mine)), null);
+        await tick();
+        assert.equal(p.calls.fetch.length, 0);
+        assert.ok(p.calls.me >= 1);
+        const action = p.registrations.actions.find(a => a.label === "訳す");
+        assert.equal(action.visible({ ...p.ctx(mine), currentUserId: null }), false);
+    });
+
+    it("account switch refreshes the user id", async () => {
+        const msg = koMessage("1000000000000000605", "안녕", { channel_id: DM, author: { id: OTHER, username: "o" } });
+        const p = loadPlugin({ sql: fakeStore({ messages: [msg] }), me: { id: ME } });
+        await tick();
+        p.accountSwitch[0](OTHER);
+        const action = p.registrations.actions.find(a => a.label === "訳す");
+        assert.equal(action.visible({ ...p.ctx(msg), currentUserId: null }), false); // now it is "my" message
+    });
+
+    it("composer press after such a render opens the menu for that channel, labelled from the channels row", async () => {
+        const msg = koMessage("1000000000000000606", "안녕", { channel_id: DM });
+        const p = loadPlugin({
+            sql: fakeStore({ messages: [msg], channels: [dmRow], users: [otherUser] }),
+            choose: (_o, n) => (n === 1 ? 0 : -1)
+        });
+        await p.trAccessory.opts.render(p.desktopCtx(msg));
+        p.registrations.composer.opts.onPress({ channelId: null, currentUserId: null, reply: () => "" });
+        await tick(30);
+        assert.equal(p.calls.chooses.length, 1);
+        assert.match(p.calls.chooses[0].title, /JaKoChat: OFF/);
+        assert.ok(p.calls.chooses[0].title.endsWith("— テスター"), p.calls.chooses[0].title);
+        assert.deepEqual(plain(p.store.get("state").enabled), [DM]);
+        assert.equal(p.registrations.composer.updates.at(-1).tint, 0xff5865f2);
+    });
+
+    it("labels: guild channel -> #name, group DM -> name, fallback -> last 4 digits", async () => {
+        const G = "1000000000000000811", GDM = "1000000000000000812", NONE = "1000000000000009999";
+        const mk = (id, ch) => koMessage(id, "안녕", { channel_id: ch });
+        const m1 = mk("1000000000000000701", G), m2 = mk("1000000000000000702", GDM), m3 = mk("1000000000000000703", NONE);
+        const p = loadPlugin({
+            sql: fakeStore({
+                messages: [m1, m2, { ...m3, author: { id: ME, username: "me" } }],
+                channels: [{ id: G, type: 0, guild_id: "5", name: "general" }, { id: GDM, type: 3, name: "ゲーム部", recipients: [], recipient_ids: [OTHER] }]
+            }),
+            choose: () => -1
+        });
+        for (const m of [m1, m2, m3]) {
+            await p.trAccessory.opts.render(p.desktopCtx(m));
+            p.registrations.composer.opts.onPress({ channelId: null, currentUserId: null, reply: () => "" });
+            await tick(30);
+        }
+        assert.deepEqual(p.calls.chooses.map(c => c.title.split("— ")[1]), ["#general", "ゲーム部", "…9999"]);
+    });
+
+    it("the typing request updates the last viewed channel and passes through", async () => {
+        const X = "1000000000000000555", Y = "1000000000000000556";
+        const p = loadPlugin({ choose: () => -1 });
+        assert.equal(await p.typing(X), undefined);
+        p.registrations.composer.opts.onPress({ channelId: null, currentUserId: ME, reply: () => "" });
+        await tick(30);
+        assert.ok(p.calls.chooses[0].title.endsWith("…0555"));
+        await p.typing(Y);
+        p.registrations.composer.opts.onPress({ channelId: null, currentUserId: ME, reply: () => "" });
+        await tick(30);
+        assert.ok(p.calls.chooses[1].title.endsWith("…0556"));
+        assert.deepEqual(p.typingHook.filter && plain(p.typingHook.filter), { method: "POST", pathPrefix: "/channels/", pathSuffix: "/typing" });
+    });
+
+    it("「別の会話を選ぶ…」 lists recent channels (max 8, distinct, newest first) and opens the picked one", async () => {
+        const ids = Array.from({ length: 10 }, (_, i) => `100000000000000${String(1000 + i)}`);
+        const answers = [];
+        const p = loadPlugin({
+            choose: (o, n) => {
+                answers.push(o.title);
+                if (n === 1) return o.options.length - 1; // 別の会話を選ぶ…
+                if (n === 2) return 2; // third newest
+                if (n === 3) return 0; // toggle ON for the picked channel
+                return -1;
+            }
+        });
+        for (const id of ids) await p.typing(id);
+        await p.typing(ids[9]); // repeated: still distinct
+        p.registrations.composer.opts.onPress({ channelId: null, currentUserId: ME, reply: () => "" });
+        await tick(60);
+        assert.equal(p.calls.chooses.length, 3);
+        assert.ok(p.calls.chooses[0].title.endsWith("…1009"));
+        const list = p.calls.chooses[1];
+        assert.equal(list.options.length, 8);
+        assert.deepEqual(plain(list.options), [9, 8, 7, 6, 5, 4, 3, 2].map(i => `…${String(1000 + i).slice(-4)}`));
+        // the picked channel (third newest = ids[7]) got its own menu and toggle
+        assert.ok(p.calls.chooses[2].title.endsWith("…1007"));
+        assert.deepEqual(plain(p.store.get("state").enabled), [ids[7]]);
+    });
+
+    it("no channel known: toast; recent list empty -> no picker", async () => {
+        const p = loadPlugin({ choose: () => -1 });
+        p.registrations.composer.opts.onPress({ channelId: null, currentUserId: null, reply: () => "" });
+        await tick();
+        assert.equal(p.calls.chooses.length, 0);
+        assert.match(p.calls.toasts.at(-1), /チャンネルを開いてから/);
+    });
+
+    it("message actions note the channel too (ctx.message)", async () => {
+        const msg = koMessage("1000000000000000607", "안녕", { channel_id: "1000000000000000777" });
+        const p = loadPlugin({ choose: () => -1 });
+        p.registrations.actions.find(a => a.label === "訳す").onPress({ messageId: msg.id, channelId: null, currentUserId: ME, message: msg, reply: () => "" });
+        p.registrations.composer.opts.onPress({ channelId: null, currentUserId: ME, reply: () => "" });
+        await tick(30);
+        assert.ok(p.calls.chooses[0].title.endsWith("…0777") || p.calls.chooses[0].title.includes("テスター"));
     });
 });
 

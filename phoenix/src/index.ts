@@ -14,8 +14,9 @@ import {
     pickReceiveModel, replaceChoseongReplies, shouldLog, shouldTranslateOutgoing, stripAddedLaughter
 } from "../../plugin/jaKoChat/utils";
 import { translate, type TranslateResult } from "./api";
-import { clearContext, deleteMessage, findMessage, getContext, latestOtherAuthorName, type CachedMessage, updateMessageContent, upsertMessage } from "./context";
+import { clearContext, deleteMessage, getContext, latestOtherAuthorName, type CachedMessage, updateMessageContent, upsertMessage } from "./context";
 import { flush, read, remove, save } from "./persist";
+import { channelLabelFromStore, clearStoreCache, forgetMessage, messageFromCache, peekMessage } from "./store";
 
 declare const __VERSION__: string;
 
@@ -575,17 +576,64 @@ function toggleExplanation(message: CachedMessage) {
 
 // ---------- message accessories ----------
 
+/** Desktop Phoenix passes only messageId to accessory renders (channelId / currentUserId are null, no message),
+ *  so the message comes from the gateway cache or Phoenix's own cache, and the user id from phoenix.discord.me(). */
+let meId: string | null = null;
+let meSettled = false;
+let meReady: Promise<void> = Promise.resolve();
+
+function loadMe() {
+    meSettled = false;
+    const me = phoenix.discord?.me;
+    if (typeof me !== "function") {
+        meSettled = true;
+        meReady = Promise.resolve();
+        return;
+    }
+    meReady = (async () => {
+        try {
+            const u = await phoenix.discord.me();
+            meId = u?.id ?? null;
+        } catch { }
+    })().finally(() => {
+        meSettled = true;
+        refreshAll();
+    });
+}
+
+const currentUser = (ctx?: Phoenix.UiContext) => ctx?.currentUserId ?? meId;
+
 function resolveMessage(ctx: Phoenix.MessageContext): CachedMessage | undefined {
-    const m = ctx.message ?? findMessage(ctx.messageId, ctx.channelId);
+    const m = ctx.message ?? peekMessage(ctx.messageId, ctx.channelId);
     if (!m) return undefined;
     return m.channel_id ? m : { ...m, channel_id: ctx.channelId ?? "" };
 }
 
-const isOwn = (m: CachedMessage, ctx: Phoenix.UiContext) => !!ctx.currentUserId && m.author?.id === ctx.currentUserId;
+const isOwn = (m: CachedMessage, ctx: Phoenix.UiContext) => {
+    const me = currentUser(ctx);
+    return !!me && m.author?.id === me;
+};
 
-function renderTranslation(ctx: Phoenix.MessageContext): Phoenix.Rendered {
-    const message = resolveMessage(ctx);
-    if (!message) return null;
+/** Draws synchronously when the message and the user id are known, otherwise loads them first (render may return a Promise). */
+function renderWith(ctx: Phoenix.MessageContext, needsMe: boolean, draw: (m: CachedMessage, ctx: Phoenix.MessageContext) => Phoenix.Rendered): Phoenix.Rendered | Promise<Phoenix.Rendered> {
+    const m = resolveMessage(ctx);
+    if (m && (!needsMe || ctx.currentUserId || meSettled)) return draw(m, ctx);
+    return (async () => {
+        try {
+            if (needsMe && !ctx.currentUserId) await meReady;
+            const found = m ?? await messageFromCache(ctx.messageId, ctx.channelId);
+            if (!found) return null;
+            return draw(found.channel_id ? found : { ...found, channel_id: ctx.channelId ?? "" }, ctx);
+        } catch {
+            return null;
+        }
+    })();
+}
+
+const renderTranslation = (ctx: Phoenix.MessageContext) => renderWith(ctx, true, drawTranslation);
+const renderExplanation = (ctx: Phoenix.MessageContext) => renderWith(ctx, false, drawExplanation);
+
+function drawTranslation(message: CachedMessage, ctx: Phoenix.MessageContext): Phoenix.Rendered {
     noteOpenChannel(message.channel_id || ctx.channelId);
 
     if (isOwn(message, ctx)) {
@@ -615,9 +663,8 @@ function renderTranslation(ctx: Phoenix.MessageContext): Phoenix.Rendered {
     return null;
 }
 
-function renderExplanation(ctx: Phoenix.MessageContext): Phoenix.Rendered {
-    const message = resolveMessage(ctx);
-    if (!message || !message.content) return null;
+function drawExplanation(message: CachedMessage): Phoenix.Rendered {
+    if (!message.content) return null;
     const id = message.id;
     const state = viewStates.get(`ex:${id}`);
     if (state?.status === "loading") return "解説中…";
@@ -654,15 +701,26 @@ function refreshTint(channelId: string | null | undefined, force = false) {
  *  and there is no API for the open channel, so this is the best guess. Only fed by things that happen in
  *  the viewed channel (messages drawn, sends, message actions, UI contexts), never by the gateway. */
 let lastViewed: { id: string; at: number; } | undefined;
+/** Distinct channels seen as open, newest first. */
+const RECENT_MAX = 8;
+const recentChannels: { id: string; at: number; }[] = [];
 
 function noteOpenChannel(channelId: string | null | undefined) {
     if (!channelId) return;
     lastViewed = { id: channelId, at: Date.now() };
+    const i = recentChannels.findIndex(c => c.id === channelId);
+    if (i !== -1) recentChannels.splice(i, 1);
+    recentChannels.unshift(lastViewed);
+    if (recentChannels.length > RECENT_MAX) recentChannels.length = RECENT_MAX;
     if (channelId !== tintedFor) refreshTint(channelId);
 }
 
-function channelLabel(id: string, meId?: string | null) {
-    return latestOtherAuthorName(id, meId) ?? `…${id.slice(-4)}`;
+async function channelLabel(id: string, me?: string | null) {
+    let label: string | undefined;
+    try {
+        label = await channelLabelFromStore(id, me);
+    } catch { }
+    return label ?? latestOtherAuthorName(id, me) ?? `…${id.slice(-4)}`;
 }
 
 function describeChannelState(id: string) {
@@ -674,14 +732,33 @@ function toastState(id: string) {
     phoenix.ui.toast(`韓国語翻訳: ${isChannelEnabled(id) ? "ON" : "OFF"}（${describeChannelState(id)}）`);
 }
 
+async function pickChannel(me: string | null): Promise<string | undefined> {
+    const recent = recentChannels.map(c => c.id);
+    if (!recent.length) return undefined;
+    const names = await Promise.all(recent.map(id => channelLabel(id, me)));
+    const i = await phoenix.ui.choose({ title: "どの会話の設定を開きますか？", options: names });
+    return i >= 0 && i < recent.length ? recent[i] : undefined;
+}
+
 async function openMenu(ctx: Phoenix.UiContext) {
     noteOpenChannel(ctx.channelId);
+    const me = currentUser(ctx);
+    // on desktop the composer context has no channelId: the channel last drawn / typed in / sent to stands in
     const id = ctx.channelId ?? lastViewed?.id;
     if (!id) {
-        phoenix.ui.toast("チャンネルを開いてから押してください");
+        if (!recentChannels.length) {
+            phoenix.ui.toast("チャンネルを開いてから押してください");
+            return;
+        }
+        const picked = await pickChannel(me);
+        if (picked) await showMenu(picked, me);
         return;
     }
-    refreshTint(id, true);
+    await showMenu(id, me);
+}
+
+async function showMenu(id: string, me: string | null) {
+    if (id === lastViewed?.id) refreshTint(id, true);
     const enabled = isChannelEnabled(id);
     const rows: { label: string; run(): void | Promise<void>; }[] = [
         { label: enabled ? "このチャンネルの翻訳を OFF にする" : "このチャンネルの翻訳を ON にする", run: () => { toggleChannel(id); } },
@@ -707,13 +784,21 @@ async function openMenu(ctx: Phoenix.UiContext) {
     ];
     if (isLogOn()) rows.push({ label: "ログを見る", run: showLog });
 
+    let other: string | undefined;
+    rows.push({ label: "別の会話を選ぶ…", run: async () => { other = await pickChannel(me); } });
+
     const picked = await phoenix.ui.choose({
-        title: `JaKoChat: ${enabled ? "ON" : "OFF"}（${describeChannelState(id)}）— ${channelLabel(id, ctx.currentUserId)}`,
+        title: `JaKoChat: ${enabled ? "ON" : "OFF"}（${describeChannelState(id)}）— ${await channelLabel(id, me)}`,
         options: rows.map(r => r.label)
     });
     if (picked < 0 || picked >= rows.length) return;
     await rows[picked].run();
-    refreshTint(id, true);
+    if (other) {
+        await showMenu(other, me);
+        return;
+    }
+    if (picked === rows.length - 1) return;
+    if (id === lastViewed?.id) refreshTint(id, true);
     toastState(id);
 }
 
@@ -898,6 +983,21 @@ if (menuRemover) removers.push(menuRemover);
 
 removers.push(phoenix.discord.onRequest({ method: "POST", pathPrefix: "/channels/", pathSuffix: "/messages" }, onSendRequest));
 
+// Typing in the composer is the best "this channel is open" signal on desktop. Passes the request through.
+const TYPING_PATH = /^\/channels\/(\d+)\/typing$/;
+removers.push(phoenix.discord.onRequest({ method: "POST", pathPrefix: "/channels/", pathSuffix: "/typing" }, req => {
+    try {
+        const m = TYPING_PATH.exec(req.path.split("?")[0]);
+        if (m) noteOpenChannel(m[1]);
+    } catch { }
+}));
+
+loadMe();
+phoenix.onAccountSwitch?.(userId => {
+    meId = userId || null;
+    loadMe();
+});
+
 // gateway: message cache for prompt context, and edits/deletes that invalidate accessories
 const gw = phoenix.gateway;
 if (gw?.messageCreate) {
@@ -908,6 +1008,7 @@ if (gw?.messageUpdate) {
         if (!m?.id || !m.channel_id) return;
         upsertMessage(m);
         updateMessageContent(m);
+        forgetMessage(m.id);
         notify(m.id);
     });
 }
@@ -922,5 +1023,6 @@ phoenix.onUnload(() => {
         try { r(); } catch { }
     }
     clearContext();
+    clearStoreCache();
     flush();
 });

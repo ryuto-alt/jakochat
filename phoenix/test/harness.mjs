@@ -45,7 +45,8 @@ function fetchResponse({ status, body }) {
  * @param {any[]} [o.page] what GET /channels/x/messages returns
  */
 export function loadPlugin(o = {}) {
-    const calls = { fetch: [], logs: [], toasts: [], gets: [], copies: [], chooses: [], sheets: [] };
+    const calls = { fetch: [], logs: [], toasts: [], gets: [], copies: [], chooses: [], sheets: [], sql: [], me: 0 };
+    const accountSwitch = [];
     const store = new Map(Object.entries(o.storage ?? {}).map(([k, v]) => [k, JSON.parse(JSON.stringify(v))]));
     const storageWrites = [];
     const registrations = { composer: undefined, accessories: [], actions: [], menuActions: [], requestHooks: [], onUnload: [], schema: undefined };
@@ -94,7 +95,20 @@ export function loadPlugin(o = {}) {
             const out = o.fetch ? await o.fetch(url, init, calls.fetch.length) : apiOk("번역");
             return fetchResponse(out);
         },
+        stores: {
+            async sql(query, ...args) {
+                calls.sql.push({ query, args });
+                return o.sql ? o.sql(query, args) : [];
+            }
+        },
+        onAccountSwitch: fn => accountSwitch.push(fn),
         discord: {
+            // like Phoenix: the signed-in user from the app's cache
+            async me() {
+                calls.me++;
+                if (o.me === null) return null;
+                return o.me ?? { id: ME };
+            },
             onRequest(filter, handler) {
                 const entry = { filter, handler };
                 registrations.requestHooks.push(entry);
@@ -146,11 +160,20 @@ export function loadPlugin(o = {}) {
     const emit = (name, payload) => (listeners.get(name) ?? []).forEach(fn => fn(payload));
 
     return {
-        phoenix, calls, store, storageWrites, registrations, consoleCalls, emit, code,
+        phoenix, calls, store, storageWrites, registrations, consoleCalls, emit, code, accountSwitch,
         settings: settingsObj,
         trAccessory: registrations.accessories[0],
         exAccessory: registrations.accessories[1],
         sendHook: registrations.requestHooks[0],
+        typingHook: registrations.requestHooks[1],
+        /** Runs the typing hook like Sunbird does for POST /channels/<id>/typing. */
+        typing(channelId) {
+            return this.typingHook.handler({ method: "POST", path: `/channels/${channelId}/typing`, body: "", json: () => null });
+        },
+        /** What desktop Phoenix really passes to an accessory render: only the message id. */
+        desktopCtx(message) {
+            return { messageId: message.id, channelId: null, currentUserId: null, reply: () => "" };
+        },
         /** Runs the outgoing hook like Sunbird does for POST /channels/<id>/messages. */
         async send(channelId, body, { raw } = {}) {
             const text = raw ?? JSON.stringify(body);
