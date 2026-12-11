@@ -628,6 +628,109 @@ describe("desktop Phoenix contexts (messageId only, read from Phoenix's cache)",
         await tick(30);
         assert.ok(p.calls.chooses[0].title.endsWith("…0777") || p.calls.chooses[0].title.includes("テスター"));
     });
+
+    /** fakeStore plus a mutable meta table. */
+    function withMeta(meta, base = fakeStore()) {
+        return (query, args) => {
+            if (/from meta where k = \?/.test(query)) {
+                const v = meta[args[0]];
+                return v === undefined ? [] : [{ v: JSON.stringify(v) }];
+            }
+            return base(query, args);
+        };
+    }
+    const selected = id => ({ guild_id: null, channel_id: id, favorites: false });
+
+    it("KO press uses meta.selected even when lastViewed points elsewhere", async () => {
+        const X = "1000000000000000555";
+        const meta = { selected: selected(DM) };
+        const p = loadPlugin({ sql: withMeta(meta, fakeStore({ channels: [dmRow], users: [otherUser] })), choose: (_o, n) => (n === 1 ? 0 : -1) });
+        await p.typing(X); // lastViewed = X
+        p.registrations.composer.opts.onPress({ channelId: null, currentUserId: ME, reply: () => "" });
+        await tick(30);
+        assert.equal(p.calls.chooses.length, 1);
+        assert.ok(p.calls.chooses[0].title.endsWith("— テスター"), p.calls.chooses[0].title);
+        assert.deepEqual(plain(p.store.get("state").enabled), [DM]);
+        // still reachable through 別の会話を選ぶ…
+        assert.equal(p.calls.chooses[0].options.at(-1), "別の会話を選ぶ…");
+    });
+
+    it("KO press falls back to lastViewed when meta.selected is missing", async () => {
+        const X = "1000000000000000555";
+        const p = loadPlugin({ sql: withMeta({}), choose: () => -1 });
+        await p.typing(X);
+        p.registrations.composer.opts.onPress({ channelId: null, currentUserId: ME, reply: () => "" });
+        await tick(30);
+        assert.ok(p.calls.chooses[0].title.endsWith("…0555"));
+    });
+
+    it("the tint loop follows meta.selected changes and stops on unload", async () => {
+        const A = "1000000000000000801", B = "1000000000000000802";
+        const meta = { selected: selected(A) };
+        const p = loadPlugin({ storage: channelOn({ enabled: [A] }), sql: withMeta(meta) });
+        const { updates } = p.registrations.composer;
+        await p.tintTick();
+        assert.deepEqual(plain(updates.at(-1)), { tint: 0xff5865f2 });
+        meta.selected = selected(B);
+        await p.tintTick();
+        assert.deepEqual(plain(updates.at(-1)), { tint: null });
+        const n = updates.length;
+        await p.tintTick(); // unchanged: no update
+        assert.equal(updates.length, n);
+        // the recent list got both channels
+        meta.selected = { channel_id: null };
+        p.registrations.composer.opts.onPress({ channelId: null, currentUserId: ME, reply: () => "" });
+        await tick(30);
+        assert.ok(p.calls.chooses[0].title.endsWith("…0802"));
+        p.registrations.onUnload[0]();
+        const sqlBefore = p.calls.sql.length;
+        await p.tintTick();
+        assert.equal(p.calls.sql.length, sqlBefore);
+    });
+
+    it("meId falls back to meta.me when discord.me() gives nothing", async () => {
+        const mine = koMessage("1000000000000000610", "내일 같이 게임하자", { channel_id: DM, author: { id: ME, username: "me" } });
+        const p = loadPlugin({ me: null, sql: withMeta({ me: { id: ME } }, fakeStore({ messages: [mine] })), fetch: () => apiOk("x") });
+        await tick(20);
+        const action = p.registrations.actions.find(a => a.label === "訳す");
+        assert.equal(action.visible({ ...p.ctx(mine), currentUserId: null }), false);
+    });
+
+    it("訳す / 解説 are visible when the message cannot be resolved, and onPress resolves it via the store", async () => {
+        const msg = koMessage("1000000000000000611", "안녕 오늘 뭐해?", { channel_id: DM });
+        const p = loadPlugin({ sql: fakeStore({ messages: [msg] }), fetch: () => apiOk("こんにちは") });
+        const tr = p.registrations.actions.find(a => a.label === "訳す");
+        const ex = p.registrations.actions.find(a => a.label === "解説");
+        const ctx = { messageId: msg.id, channelId: null, currentUserId: ME, message: null, reply: () => "" };
+        assert.equal(tr.visible(ctx), true);
+        assert.equal(ex.visible(ctx), true);
+        // rows that need a known translation stay hidden
+        for (const label of ["訳し直す", "訳を隠す", "変な訳として記録"]) {
+            assert.equal(p.registrations.actions.find(a => a.label === label).visible(ctx), false, label);
+        }
+        await tr.onPress(ctx);
+        await tick(20);
+        assert.equal(p.calls.fetch.length, 1);
+        assert.equal(p.calls.toasts.length, 0);
+        // once loaded, an own message is hidden again
+        const own = { ...ctx, currentUserId: msg.author.id };
+        assert.equal(tr.visible(own), false);
+    });
+
+    it("訳す on a non-Korean (or own, or missing) message toasts and does not call the API", async () => {
+        const ja = koMessage("1000000000000000612", "こんにちは", { channel_id: DM });
+        const own = koMessage("1000000000000000613", "안녕", { channel_id: DM, author: { id: ME, username: "me" } });
+        const p = loadPlugin({ sql: fakeStore({ messages: [ja, own] }) });
+        const tr = p.registrations.actions.find(a => a.label === "訳す");
+        const ex = p.registrations.actions.find(a => a.label === "解説");
+        const mk = m => ({ messageId: m.id, channelId: null, currentUserId: ME, message: null, reply: () => "" });
+        await tr.onPress(mk(ja));
+        await ex.onPress(mk(own));
+        await tr.onPress({ ...mk(ja), messageId: "999" });
+        assert.deepEqual(plain(p.calls.toasts), Array(3).fill("韓国語のメッセージではありません"));
+        await tick(20);
+        assert.equal(p.calls.fetch.length, 0);
+    });
 });
 
 describe("logging", () => {

@@ -16,7 +16,7 @@ import {
 import { translate, type TranslateResult } from "./api";
 import { clearContext, deleteMessage, getContext, latestOtherAuthorName, type CachedMessage, updateMessageContent, upsertMessage } from "./context";
 import { flush, read, remove, save } from "./persist";
-import { channelLabelFromStore, clearStoreCache, forgetMessage, messageFromCache, peekMessage } from "./store";
+import { channelLabelFromStore, clearStoreCache, forgetMessage, meFromStore, messageFromCache, peekMessage, selectedChannel } from "./store";
 
 declare const __VERSION__: string;
 
@@ -585,16 +585,18 @@ let meReady: Promise<void> = Promise.resolve();
 function loadMe() {
     meSettled = false;
     const me = phoenix.discord?.me;
-    if (typeof me !== "function") {
-        meSettled = true;
-        meReady = Promise.resolve();
-        return;
-    }
     meReady = (async () => {
         try {
-            const u = await phoenix.discord.me();
-            meId = u?.id ?? null;
+            if (typeof me === "function") {
+                const u = await phoenix.discord.me();
+                meId = u?.id ?? null;
+            }
         } catch { }
+        if (!meId) {
+            try {
+                meId = await meFromStore();
+            } catch { }
+        }
     })().finally(() => {
         meSettled = true;
         refreshAll();
@@ -743,8 +745,16 @@ async function pickChannel(me: string | null): Promise<string | undefined> {
 async function openMenu(ctx: Phoenix.UiContext) {
     noteOpenChannel(ctx.channelId);
     const me = currentUser(ctx);
-    // on desktop the composer context has no channelId: the channel last drawn / typed in / sent to stands in
-    const id = ctx.channelId ?? lastViewed?.id;
+    // on desktop the composer context has no channelId: Phoenix's own "selected" channel is the truth,
+    // the channel last drawn / typed in / sent to is only the fallback
+    let id = ctx.channelId ?? undefined;
+    if (!id) {
+        try {
+            id = (await selectedChannel(true)) ?? undefined;
+        } catch { }
+        if (id) noteOpenChannel(id);
+    }
+    id ??= lastViewed?.id;
     if (!id) {
         if (!recentChannels.length) {
             phoenix.ui.toast("チャンネルを開いてから押してください");
@@ -883,9 +893,19 @@ async function onSendRequest(req: Phoenix.InterceptedRequest): Promise<Phoenix.R
 
 const removers: (() => void)[] = [];
 
+const isKoreanFromOther = (m: CachedMessage, ctx: Phoenix.MessageContext) => !!m.content && hasHangul(m.content) && !isOwn(m, ctx);
+
+/** Shown when the message resolves and is Korean from someone else, and also when it cannot be resolved
+ *  synchronously (old messages are not in our caches yet): onPress resolves it and says so if it does not fit. */
 function visibleHangul(ctx: Phoenix.MessageContext) {
     const m = resolveMessage(ctx);
-    return !!m && !!m.content && hasHangul(m.content) && !isOwn(m, ctx);
+    return m ? isKoreanFromOther(m, ctx) : true;
+}
+
+/** Like visibleHangul but needs a known Korean message (for rows that depend on a cached translation). */
+function visibleKnownHangul(ctx: Phoenix.MessageContext) {
+    const m = resolveMessage(ctx);
+    return !!m && isKoreanFromOther(m, ctx);
 }
 
 function withMessage(fn: (m: CachedMessage, ctx: Phoenix.MessageContext) => void) {
@@ -893,6 +913,27 @@ function withMessage(fn: (m: CachedMessage, ctx: Phoenix.MessageContext) => void
         const m = resolveMessage(ctx);
         noteOpenChannel(ctx.message?.channel_id ?? ctx.channelId);
         if (m) fn(m, ctx);
+    };
+}
+
+/** Resolves the message asynchronously when needed; for anything but a Korean message from someone else, toasts and stops. */
+function withKoreanMessage(fn: (m: CachedMessage, ctx: Phoenix.MessageContext) => void) {
+    return async (ctx: Phoenix.MessageContext) => {
+        noteOpenChannel(ctx.message?.channel_id ?? ctx.channelId);
+        try {
+            let m = resolveMessage(ctx);
+            if (!m) {
+                const found = await messageFromCache(ctx.messageId, ctx.channelId);
+                if (found) m = found.channel_id ? found : { ...found, channel_id: ctx.channelId ?? "" };
+            }
+            if (m && !ctx.currentUserId && !meSettled) await meReady;
+            if (!m || !isKoreanFromOther(m, ctx)) {
+                phoenix.ui.toast("韓国語のメッセージではありません");
+                return;
+            }
+            noteOpenChannel(m.channel_id);
+            fn(m, ctx);
+        } catch { }
     };
 }
 
@@ -914,13 +955,13 @@ removers.push(trAcc, exAcc);
 removers.push(phoenix.ui.addMessageAction({
     label: "訳す",
     visible: visibleHangul,
-    onPress: withMessage(m => void request("tr", m, false, "popover"))
+    onPress: withKoreanMessage(m => void request("tr", m, false, "popover"))
 }));
 removers.push(phoenix.ui.addMessageAction({
     label: "訳し直す",
     visible: ctx => {
         const m = resolveMessage(ctx);
-        return visibleHangul(ctx) && !!m && !!caches.tr.get(m);
+        return visibleKnownHangul(ctx) && !!m && !!caches.tr.get(m);
     },
     onPress: withMessage(m => void request("tr", m, true, "retranslate"))
 }));
@@ -939,7 +980,7 @@ removers.push(phoenix.ui.addMessageAction({
 removers.push(phoenix.ui.addMessageAction({
     label: "解説",
     visible: visibleHangul,
-    onPress: withMessage(m => toggleExplanation(m))
+    onPress: withKoreanMessage(m => toggleExplanation(m))
 }));
 removers.push(phoenix.ui.addMessageAction({
     label: "変な訳として記録",
@@ -956,12 +997,22 @@ removers.push(phoenix.ui.addMessageAction({
     label: "元の日本語を見る",
     visible: ctx => {
         const m = resolveMessage(ctx);
-        return !!m && isOwn(m, ctx) && !!m.content && originals.has(originalKey(m.channel_id, m.content));
+        if (!m) return true;
+        return isOwn(m, ctx) && !!m.content && originals.has(originalKey(m.channel_id, m.content));
     },
-    onPress: withMessage(m => {
-        const original = originals.get(originalKey(m.channel_id, m.content));
-        if (original) phoenix.ui.toast(original);
-    })
+    onPress: async ctx => {
+        noteOpenChannel(ctx.message?.channel_id ?? ctx.channelId);
+        try {
+            let m = resolveMessage(ctx);
+            if (!m) {
+                const found = await messageFromCache(ctx.messageId, ctx.channelId);
+                if (found) m = found.channel_id ? found : { ...found, channel_id: ctx.channelId ?? "" };
+            }
+            if (m && !ctx.currentUserId && !meSettled) await meReady;
+            const original = m && isOwn(m, ctx) && m.content ? originals.get(originalKey(m.channel_id, m.content)) : undefined;
+            phoenix.ui.toast(original ?? "元の日本語は見つかりません");
+        } catch { }
+    }
 }));
 
 const menuRemover = phoenix.ui.addMenuAction?.({
@@ -990,6 +1041,26 @@ removers.push(phoenix.discord.onRequest({ method: "POST", pathPrefix: "/channels
         if (m) noteOpenChannel(m[1]);
     } catch { }
 }));
+
+/** Sunbird has no channel-change event, so poll Phoenix's own "selected" channel and keep the composer tint
+ *  (and the recent list) in step with it. */
+const SELECTED_POLL_MS = 1600; // distinct from the 1500 ms storage flush so tests can drive it
+async function watchSelectedChannel() {
+    let last: string | null = null;
+    while (alive) {
+        try {
+            await phoenix.sleep(SELECTED_POLL_MS);
+            if (!alive) break;
+            const id = await selectedChannel(true);
+            if (id && id !== last) {
+                last = id;
+                noteOpenChannel(id);
+                refreshTint(id, true);
+            }
+        } catch { }
+    }
+}
+void watchSelectedChannel();
 
 loadMe();
 phoenix.onAccountSwitch?.(userId => {

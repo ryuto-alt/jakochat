@@ -32,6 +32,28 @@ function parse<T>(v: unknown): T | undefined {
     }
 }
 
+// ---------- meta: the channel selected in the UI, the current user ----------
+
+const SELECTED_TTL_MS = 500;
+let selectedCache: { at: number; id: string | null; } | undefined;
+
+/** The channel currently selected in Phoenix's UI (meta k='selected'), or null. Cached briefly unless `fresh`. */
+export async function selectedChannel(fresh = false): Promise<string | null> {
+    if (!fresh && selectedCache && Date.now() - selectedCache.at < SELECTED_TTL_MS) return selectedCache.id;
+    const rows = await sql<{ v: string; }>("select cast(v as text) v from meta where k = ?", "selected");
+    const id = parse<{ channel_id?: unknown; }>(rows[0]?.v)?.channel_id;
+    const out = typeof id === "string" && id ? id : null;
+    selectedCache = { at: Date.now(), id: out };
+    return out;
+}
+
+/** The signed-in user's id from meta k='me'. */
+export async function meFromStore(): Promise<string | null> {
+    const rows = await sql<{ v: string; }>("select cast(v as text) v from meta where k = ?", "me");
+    const id = parse<{ id?: unknown; }>(rows[0]?.v)?.id;
+    return typeof id === "string" && id ? id : null;
+}
+
 // ---------- messages ----------
 
 /** Messages read from the store. Insertion order doubles as LRU order. */
@@ -91,6 +113,7 @@ export function clearStoreCache() {
     misses.clear();
     pending.clear();
     labels.clear();
+    selectedCache = undefined;
 }
 
 // ---------- channel labels ----------

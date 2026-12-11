@@ -51,6 +51,7 @@ export function loadPlugin(o = {}) {
     const storageWrites = [];
     const registrations = { composer: undefined, accessories: [], actions: [], menuActions: [], requestHooks: [], onUnload: [], schema: undefined };
     const listeners = new Map();
+    const tintWaiters = [];
     let settingsObj;
 
     const log = {};
@@ -89,7 +90,11 @@ export function loadPlugin(o = {}) {
             }
         },
         // Short sleeps (debounce, retry delay) resolve at once; long ones (request timeouts) run 1000x faster than real time.
-        sleep: ms => (ms > 2000 ? new Promise(r => setTimeout(r, ms / 1000)) : Promise.resolve()),
+        // The 1600 ms selected-channel poll is gated: it waits until the test calls tintTick() (else it would spin).
+        sleep: ms => {
+            if (ms === 1600) return new Promise(r => tintWaiters.push(r));
+            return ms > 2000 ? new Promise(r => setTimeout(r, ms / 1000)) : Promise.resolve();
+        },
         async fetch(url, init) {
             calls.fetch.push({ url, init: JSON.parse(JSON.stringify(init)) });
             const out = o.fetch ? await o.fetch(url, init, calls.fetch.length) : apiOk("번역");
@@ -162,6 +167,12 @@ export function loadPlugin(o = {}) {
     return {
         phoenix, calls, store, storageWrites, registrations, consoleCalls, emit, code, accountSwitch,
         settings: settingsObj,
+        /** Lets the selected-channel poll run one iteration (and waits for it to finish). */
+        async tintTick() {
+            const w = tintWaiters.splice(0);
+            w.forEach(r => r());
+            await tick(10);
+        },
         trAccessory: registrations.accessories[0],
         exAccessory: registrations.accessories[1],
         sendHook: registrations.requestHooks[0],
