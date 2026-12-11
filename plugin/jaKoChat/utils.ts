@@ -24,6 +24,23 @@ export function countTextLength(content: string) {
     return [...t].length;
 }
 
+const JAPANESE_RE = /[぀-ゟ゠-ヿ一-鿿ｦ-ﾟ]/g;
+const HANGUL_RE = /[ᄀ-ᇿ㄰-㆏가-힯]/g;
+const HANGUL_TEST_RE = /[ᄀ-ᇿ㄰-㆏가-힯]/;
+
+/** True when an outgoing message is mostly Japanese (has Japanese, and not more Hangul than Japanese). */
+export function shouldTranslateOutgoing(content: string) {
+    const t = stripNonText(content);
+    const ja = t.match(JAPANESE_RE)?.length ?? 0;
+    if (ja === 0) return false;
+    const ko = t.match(HANGUL_RE)?.length ?? 0;
+    return ja >= ko;
+}
+
+export function hasHangul(content: string) {
+    return HANGUL_TEST_RE.test(stripNonText(content));
+}
+
 export function pickReceiveModel(length: number, longMin: number): Model {
     if (length >= longMin) return "claude-opus-5-5";
     return "claude-sonnet-5-5";

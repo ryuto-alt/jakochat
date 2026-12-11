@@ -1,0 +1,16 @@
+{
+    "name": "jakochat-phoenix",
+    "private": true,
+    "version": "1.0.0",
+    "type": "module",
+    "description": "JaKoChat for Discord Phoenix (Sunbird plugin)",
+    "scripts": {
+        "build": "node build.mjs",
+        "typecheck": "tsc --noEmit",
+        "test": "node build.mjs && node --test test/"
+    },
+    "devDependencies": {
+        "esbuild": "^0.25.0",
+        "typescript": "^5.8.0"
+    }
+}

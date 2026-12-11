@@ -3,3 +3,5 @@ dist
 *.zip
 JaKoChat-logs/
 *.jsonl
+phoenix/node_modules
+phoenix/dist

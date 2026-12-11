@@ -18,7 +18,7 @@ import { ChannelStore, ContextMenuApi, DraftType, GuildStore, Menu, MessageStore
 
 import { BUILD_VERSION } from "./buildVersion";
 import { buildExplainSystem, buildJaToKoSystem, buildKoToJaSystem, buildUserMessage, ContextLine, Gender, Relation } from "./prompts";
-import { applyGlossaryJa, fixGlossaryJa, fixGlossaryKo, GlossaryEntry, parseGlossary, buildFeedbackLine, buildResultLine, countTextLength, feedbackKey, hasLaughter, shouldLog, hashText, looksContaminated, makePrefetchKey, modelLabel, pickReceiveModel, PrefetchKey, prefetchKeyMatches, replaceChoseongReplies, stripAddedLaughter, stripNonText, throttleReady } from "./utils";
+import { applyGlossaryJa, fixGlossaryJa, fixGlossaryKo, GlossaryEntry, parseGlossary, buildFeedbackLine, buildResultLine, countTextLength, feedbackKey, hasLaughter, shouldLog, hashText, looksContaminated, makePrefetchKey, modelLabel, pickReceiveModel, PrefetchKey, prefetchKeyMatches, replaceChoseongReplies, shouldTranslateOutgoing, hasHangul, stripAddedLaughter, throttleReady } from "./utils";
 
 const Native = VencordNative.pluginHelpers.JaKoChat as PluginNative<typeof import("./native")>;
 
@@ -143,21 +143,7 @@ const settings = definePluginSettings({
 
 // ---------- helpers ----------
 
-const JAPANESE_RE = /[぀-ゟ゠-ヿ一-鿿ｦ-ﾟ]/g;
-const HANGUL_RE = /[ᄀ-ᇿ㄰-㆏가-힯]/g;
 const MESSAGE_LIMIT = 2000;
-
-function shouldTranslateOutgoing(content: string) {
-    const t = stripNonText(content);
-    const ja = t.match(JAPANESE_RE)?.length ?? 0;
-    if (ja === 0) return false;
-    const ko = t.match(HANGUL_RE)?.length ?? 0;
-    return ja >= ko;
-}
-
-function hasHangul(content: string) {
-    return /[ᄀ-ᇿ㄰-㆏가-힯]/.test(stripNonText(content));
-}
 
 function isChannelEnabled(channelId: string) {
     return (settings.store.enabledChannels as string[]).includes(channelId);
