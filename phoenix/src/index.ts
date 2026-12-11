@@ -853,7 +853,6 @@ async function onSendRequest(req: Phoenix.InterceptedRequest): Promise<Phoenix.R
         if (!shouldTranslateOutgoing(original)) return;
 
         const deadline = Date.now() + SEND_BUDGET_MS;
-        phoenix.ui.toast("翻訳中…");
         const tr = await buildJaToKoRequest(original, channelId);
         const res = await translateJaToKo(tr, deadline);
 
