@@ -656,7 +656,8 @@ function drawTranslation(message: CachedMessage, ctx: Phoenix.MessageContext): P
         return { text: withOriginal(`${entry.text}\n（日本語訳 · ${modelLabel(entry.model)}）`), markup: true };
     }
     if (state?.status === "loading") return withOriginal("翻訳中…");
-    if (own) return originalLine;
+    // own message with a stored Japanese original: that is the "translation"; never call the API for it
+    if (own && originals.has(originalKey(message.channel_id, message.content))) return originalLine;
 
     if (isAutoOn(message.channel_id) && !entry && !hidden.has(id) && !autoRequested.has(id)) {
         const age = Date.now() - new Date(message.timestamp).getTime();
@@ -984,6 +985,37 @@ removers.push(phoenix.ui.addMessageAction({
     visible: visibleHangul,
     onPress: withKoreanMessage(m => toggleExplanation(m))
 }));
+// Double-click a Korean message to toggle its explanation. Desktop Phoenix delivers `rowDoubleTap` to JS plugins
+// without any permission and ignores the return value (the click only turns into a menu press when the handler
+// calls ev.press, which we never do), so Discord's own double-click behaviour stays as it is. Elsewhere,
+// returning false for non-Korean messages passes the event back to Phoenix.
+const doubleTapRemover = phoenix.ui.onEvent?.("rowDoubleTap", ev => {
+    try {
+        const ctx = { messageId: ev.messageId ?? "", channelId: ev.channelId ?? null, currentUserId: ev.currentUserId ?? null, message: ev.message, reply: () => "" } as Phoenix.MessageContext;
+        const m = ctx.messageId || ctx.message ? resolveMessage(ctx) : undefined;
+        if (m) {
+            if (!isKoreanMessage(m)) return false;
+            noteOpenChannel(m.channel_id);
+            toggleExplanation(m);
+            return true;
+        }
+        if (!ctx.messageId) return false;
+        void (async () => {
+            try {
+                const found = await messageFromCache(ctx.messageId, ctx.channelId);
+                if (!found || !isKoreanMessage(found)) return;
+                const full = found.channel_id ? found : { ...found, channel_id: ctx.channelId ?? "" };
+                noteOpenChannel(full.channel_id);
+                toggleExplanation(full);
+            } catch { }
+        })();
+        return false;
+    } catch {
+        return false;
+    }
+}, { intercept: true });
+if (doubleTapRemover) removers.push(doubleTapRemover);
+
 removers.push(phoenix.ui.addMessageAction({
     label: "変な訳として記録",
     visible: ctx => {

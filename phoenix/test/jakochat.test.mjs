@@ -358,10 +358,64 @@ describe("incoming ko -> ja", () => {
         assert.equal(off.trAccessory.opts.render(off.ctx(own)), null);
     });
 
-    it("own Korean message: 訳す / 解説 work on demand, original stays above the translation, auto does not translate it", async () => {
-        const own = koMessage("1000000000000000214", "내일 같이 게임하자", { author: { id: ME, username: "me" } });
+    it("auto channel: own Korean message without a stored original is auto-translated; with a stored original it is not", async () => {
+        const own = koMessage("1000000000000000216", "내일 같이 게임하자", { author: { id: ME, username: "me" } });
         const p = loadPlugin({ storage: channelOn({ auto: [CHANNEL] }), fetch: () => apiOk("明日一緒にゲームしよう") });
-        // auto channel: rendering an own message never requests a translation
+        assert.equal(p.trAccessory.opts.render(p.ctx(own)), "翻訳中…");
+        await tick();
+        assert.equal(p.calls.fetch.length, 1);
+        assert.match(p.trAccessory.opts.render(p.ctx(own)).text, /^明日一緒にゲームしよう\n（日本語訳/);
+
+        const q = loadPlugin({ storage: channelOn({ auto: [CHANNEL] }), fetch: () => apiOk("내일 같이 게임하자") });
+        await q.send(CHANNEL, { content: JA });
+        const before = q.calls.fetch.length;
+        const own2 = koMessage("1000000000000000217", "내일 같이 게임하자", { author: { id: ME, username: "me" } });
+        assert.equal(q.trAccessory.opts.render(q.ctx(own2)), `（${JA}）`);
+        await tick();
+        assert.equal(q.calls.fetch.length, before);
+
+        // original stored but shown-original setting off: still no API call
+        const r = loadPlugin({ storage: channelOn({ auto: [CHANNEL] }), settings: { showOriginalOnOwn: false }, fetch: () => apiOk("내일 같이 게임하자") });
+        await r.send(CHANNEL, { content: JA });
+        const before2 = r.calls.fetch.length;
+        assert.equal(r.trAccessory.opts.render(r.ctx(own2)), null);
+        await tick();
+        assert.equal(r.calls.fetch.length, before2);
+    });
+
+    it("double-click toggles the explanation of a Korean message; other messages pass through", async () => {
+        const p = loadPlugin({ storage: channelOn(), fetch: () => apiOk("解説テキスト") });
+        const reg = p.registrations.events.find(e => e.event === "rowDoubleTap");
+        assert.ok(reg);
+        assert.equal(reg.options.intercept, true);
+        const msg = koMessage("1000000000000000218");
+        const ev = m => ({ node: 0, event: "rowDoubleTap", messageId: m.id, channelId: null, message: m });
+        assert.notEqual(reg.handler(ev(msg)), false);
+        await tick();
+        assert.equal(p.calls.fetch.length, 1);
+        assert.match(p.exAccessory.opts.render(p.ctx(msg)).text, /解説テキスト/);
+        reg.handler(ev(msg));
+        await tick();
+        assert.equal(p.exAccessory.opts.render(p.ctx(msg)), null);
+        reg.handler(ev(msg));
+        await tick();
+        assert.equal(p.calls.fetch.length, 1); // cached
+        assert.match(p.exAccessory.opts.render(p.ctx(msg)).text, /解説テキスト/);
+
+        const ja = koMessage("1000000000000000219", "ただの日本語");
+        assert.equal(reg.handler(ev(ja)), false);
+        await tick();
+        assert.equal(p.calls.fetch.length, 1);
+        // own Korean messages work too
+        const own = koMessage("1000000000000000220", "내일 같이 게임하자", { author: { id: ME, username: "me" } });
+        assert.notEqual(reg.handler(ev(own)), false);
+        await tick();
+        assert.equal(p.calls.fetch.length, 2);
+    });
+
+    it("own Korean message: 訳す / 解説 work on demand, original stays above the translation", async () => {
+        const own = koMessage("1000000000000000214", "내일 같이 게임하자", { author: { id: ME, username: "me" } });
+        const p = loadPlugin({ storage: channelOn(), fetch: () => apiOk("明日一緒にゲームしよう") });
         assert.equal(p.trAccessory.opts.render(p.ctx(own)), null);
         await tick();
         assert.equal(p.calls.fetch.length, 0);
@@ -553,10 +607,10 @@ describe("desktop Phoenix contexts (messageId only, read from Phoenix's cache)",
     it("isOwn uses discord.me() when ctx.currentUserId is null", async () => {
         const mine = koMessage("1000000000000000604", "내일 같이 게임하자", { channel_id: DM, author: { id: ME, username: "me" } });
         const p = loadPlugin({ storage: channelOn({ auto: [DM] }), sql: fakeStore({ messages: [mine] }), fetch: () => apiOk("x") });
-        // an own Korean message must not be auto-translated (no translation request)
-        assert.equal(await p.trAccessory.opts.render(p.desktopCtx(mine)), null);
+        // own (found via discord.me()) without a stored original is auto-translated
+        assert.equal(await p.trAccessory.opts.render(p.desktopCtx(mine)), "翻訳中…");
         await tick();
-        assert.equal(p.calls.fetch.length, 0);
+        assert.equal(p.calls.fetch.length, 1);
         assert.ok(p.calls.me >= 1);
         const action = p.registrations.actions.find(a => a.label === "訳す");
         assert.equal(action.visible({ ...p.ctx(mine), currentUserId: null }), true);

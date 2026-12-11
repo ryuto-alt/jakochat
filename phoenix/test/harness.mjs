@@ -49,7 +49,7 @@ export function loadPlugin(o = {}) {
     const accountSwitch = [];
     const store = new Map(Object.entries(o.storage ?? {}).map(([k, v]) => [k, JSON.parse(JSON.stringify(v))]));
     const storageWrites = [];
-    const registrations = { composer: undefined, accessories: [], actions: [], menuActions: [], requestHooks: [], onUnload: [], schema: undefined };
+    const registrations = { composer: undefined, accessories: [], actions: [], menuActions: [], requestHooks: [], events: [], onUnload: [], schema: undefined };
     const listeners = new Map();
     const tintWaiters = [];
     let settingsObj;
@@ -141,6 +141,10 @@ export function loadPlugin(o = {}) {
             },
             addMenuAction(opts) {
                 registrations.menuActions.push(opts);
+                return () => { };
+            },
+            onEvent(event, handler, options) {
+                registrations.events.push({ event, handler, options });
                 return () => { };
             },
             async choose(opts) {
