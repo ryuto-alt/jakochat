@@ -14,7 +14,7 @@ import {
     pickReceiveModel, replaceChoseongReplies, shouldLog, shouldTranslateOutgoing, stripAddedLaughter
 } from "../../plugin/jaKoChat/utils";
 import { translate, type TranslateResult } from "./api";
-import { clearContext, deleteMessage, findMessage, getContext, type CachedMessage, updateMessageContent, upsertMessage } from "./context";
+import { clearContext, deleteMessage, findMessage, getContext, latestOtherAuthorName, type CachedMessage, updateMessageContent, upsertMessage } from "./context";
 import { flush, read, remove, save } from "./persist";
 
 declare const __VERSION__: string;
@@ -586,7 +586,7 @@ const isOwn = (m: CachedMessage, ctx: Phoenix.UiContext) => !!ctx.currentUserId 
 function renderTranslation(ctx: Phoenix.MessageContext): Phoenix.Rendered {
     const message = resolveMessage(ctx);
     if (!message) return null;
-    noteOpenChannel(ctx.channelId);
+    noteOpenChannel(message.channel_id || ctx.channelId);
 
     if (isOwn(message, ctx)) {
         if (!settings.showOriginalOnOwn || !message.content) return null;
@@ -650,8 +650,19 @@ function refreshTint(channelId: string | null | undefined, force = false) {
     } catch { }
 }
 
+/** The most recently viewed channel. The composer button's context has no channelId in DMs on some builds,
+ *  and there is no API for the open channel, so this is the best guess. Only fed by things that happen in
+ *  the viewed channel (messages drawn, sends, message actions, UI contexts), never by the gateway. */
+let lastViewed: { id: string; at: number; } | undefined;
+
 function noteOpenChannel(channelId: string | null | undefined) {
-    if (channelId && channelId !== tintedFor) refreshTint(channelId);
+    if (!channelId) return;
+    lastViewed = { id: channelId, at: Date.now() };
+    if (channelId !== tintedFor) refreshTint(channelId);
+}
+
+function channelLabel(id: string, meId?: string | null) {
+    return latestOtherAuthorName(id, meId) ?? `…${id.slice(-4)}`;
 }
 
 function describeChannelState(id: string) {
@@ -664,11 +675,13 @@ function toastState(id: string) {
 }
 
 async function openMenu(ctx: Phoenix.UiContext) {
-    const id = ctx.channelId;
+    noteOpenChannel(ctx.channelId);
+    const id = ctx.channelId ?? lastViewed?.id;
     if (!id) {
         phoenix.ui.toast("チャンネルを開いてから押してください");
         return;
     }
+    refreshTint(id, true);
     const enabled = isChannelEnabled(id);
     const rows: { label: string; run(): void | Promise<void>; }[] = [
         { label: enabled ? "このチャンネルの翻訳を OFF にする" : "このチャンネルの翻訳を ON にする", run: () => { toggleChannel(id); } },
@@ -695,7 +708,7 @@ async function openMenu(ctx: Phoenix.UiContext) {
     if (isLogOn()) rows.push({ label: "ログを見る", run: showLog });
 
     const picked = await phoenix.ui.choose({
-        title: `JaKoChat: ${enabled ? "ON" : "OFF"}（${describeChannelState(id)}）`,
+        title: `JaKoChat: ${enabled ? "ON" : "OFF"}（${describeChannelState(id)}）— ${channelLabel(id, ctx.currentUserId)}`,
         options: rows.map(r => r.label)
     });
     if (picked < 0 || picked >= rows.length) return;
@@ -794,6 +807,7 @@ function visibleHangul(ctx: Phoenix.MessageContext) {
 function withMessage(fn: (m: CachedMessage, ctx: Phoenix.MessageContext) => void) {
     return (ctx: Phoenix.MessageContext) => {
         const m = resolveMessage(ctx);
+        noteOpenChannel(ctx.message?.channel_id ?? ctx.channelId);
         if (m) fn(m, ctx);
     };
 }
@@ -804,7 +818,6 @@ composer = phoenix.ui.addComposerButton({
     icon: KO_ICON_SVG,
     label: "JaKoChat（韓国語翻訳）",
     onPress: ctx => {
-        refreshTint(ctx.channelId, true);
         void openMenu(ctx);
     }
 });

@@ -81,6 +81,19 @@ export function findMessage(id: string, channelId?: string | null): CachedMessag
     return undefined;
 }
 
+/** Display name of the newest cached author in the channel who is not `meId` (the DM partner, in a DM). */
+export function latestOtherAuthorName(channelId: string, meId?: string | null): string | undefined {
+    const l = channels.get(channelId);
+    if (!l) return undefined;
+    for (let i = l.length - 1; i >= 0; i--) {
+        const a = l[i].author;
+        if (!a || (meId && a.id === meId)) continue;
+        const name = a.global_name || a.username;
+        if (name) return name;
+    }
+    return undefined;
+}
+
 export function clearContext() {
     channels.clear();
     fetched.clear();

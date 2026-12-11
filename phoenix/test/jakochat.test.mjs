@@ -410,6 +410,38 @@ describe("composer button and menus", () => {
         assert.equal(p.registrations.composer.updates.at(-1).tint, 0xff5865f2);
     });
 
+    it("composer press with channelId null falls back to the last viewed channel (DMs)", async () => {
+        const X = "1000000000000000555";
+        const p = loadPlugin({ choose: (_o, n) => (n === 1 ? 0 : -1) });
+        const msg = koMessage("1000000000000000501", "안녕", { channel_id: X });
+        p.emit("messageCreate", msg);
+        p.trAccessory.opts.render(p.ctx(msg, { channelId: null }));
+        p.registrations.composer.opts.onPress({ channelId: null, currentUserId: ME, reply: () => "" });
+        await tick();
+        assert.equal(p.calls.chooses.length, 1);
+        assert.match(p.calls.chooses[0].title, /JaKoChat: OFF/);
+        assert.ok(p.calls.chooses[0].title.includes("テスター"));
+        assert.deepEqual(plain(p.store.get("state").enabled), [X]);
+        assert.equal(p.registrations.composer.updates.at(-1).tint, 0xff5865f2);
+    });
+
+    it("title falls back to the last 4 digits when no partner name is cached", async () => {
+        const X = "1000000000000001234";
+        const p = loadPlugin({ choose: () => -1 });
+        p.trAccessory.opts.render(p.ctx(koMessage("1000000000000000502", "안녕", { channel_id: X }), { channelId: null }));
+        p.registrations.composer.opts.onPress({ channelId: null, currentUserId: ME, reply: () => "" });
+        await tick();
+        assert.ok(p.calls.chooses[0].title.endsWith("…1234"));
+    });
+
+    it("composer press with channelId null and nothing viewed shows the toast", async () => {
+        const p = loadPlugin({ choose: () => -1 });
+        p.registrations.composer.opts.onPress({ channelId: null, currentUserId: ME, reply: () => "" });
+        await tick();
+        assert.equal(p.calls.chooses.length, 0);
+        assert.match(p.calls.toasts.at(-1), /チャンネルを開いてから/);
+    });
+
     it("the tint follows the open channel when a message of it is drawn", () => {
         const p = loadPlugin({ storage: channelOn() });
         p.trAccessory.opts.render(p.ctx(koMessage("1000000000000000301", "hello")));
