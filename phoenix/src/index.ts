@@ -638,22 +638,25 @@ const renderExplanation = (ctx: Phoenix.MessageContext) => renderWith(ctx, false
 function drawTranslation(message: CachedMessage, ctx: Phoenix.MessageContext): Phoenix.Rendered {
     noteOpenChannel(message.channel_id || ctx.channelId);
 
-    if (isOwn(message, ctx)) {
-        if (!settings.showOriginalOnOwn || !message.content) return null;
-        const original = originals.get(originalKey(message.channel_id, message.content));
-        return original ? `（${original}）` : null;
-    }
+    const own = isOwn(message, ctx);
+    const original = own && settings.showOriginalOnOwn && message.content
+        ? originals.get(originalKey(message.channel_id, message.content))
+        : undefined;
+    const originalLine = original ? `（${original}）` : null;
 
-    if (!message.content || !hasHangul(message.content)) return null;
+    if (!message.content || !hasHangul(message.content)) return originalLine;
     const id = message.id;
     const state = viewStates.get(`tr:${id}`);
-    if (state?.status === "error") return { text: `翻訳エラー: ${state.error}（メッセージのメニューの「訳す」で再試行できます）`, color: TINT_ERROR };
+    // own messages: the stored original (if any) stays visible above whatever the on-demand translation shows
+    const withOriginal = (text: string) => (originalLine ? `${originalLine}\n${text}` : text);
+    if (state?.status === "error") return { text: withOriginal(`翻訳エラー: ${state.error}（メッセージのメニューの「訳す」で再試行できます）`), color: TINT_ERROR };
 
     const entry = caches.tr.get(message);
     if (entry && !hidden.has(id)) {
-        return { text: `${entry.text}\n（日本語訳 · ${modelLabel(entry.model)}）`, markup: true };
+        return { text: withOriginal(`${entry.text}\n（日本語訳 · ${modelLabel(entry.model)}）`), markup: true };
     }
-    if (state?.status === "loading") return "翻訳中…";
+    if (state?.status === "loading") return withOriginal("翻訳中…");
+    if (own) return originalLine;
 
     if (isAutoOn(message.channel_id) && !entry && !hidden.has(id) && !autoRequested.has(id)) {
         const age = Date.now() - new Date(message.timestamp).getTime();
@@ -893,19 +896,19 @@ async function onSendRequest(req: Phoenix.InterceptedRequest): Promise<Phoenix.R
 
 const removers: (() => void)[] = [];
 
-const isKoreanFromOther = (m: CachedMessage, ctx: Phoenix.MessageContext) => !!m.content && hasHangul(m.content) && !isOwn(m, ctx);
+const isKoreanMessage = (m: CachedMessage) => !!m.content && hasHangul(m.content);
 
 /** Shown when the message resolves and is Korean from someone else, and also when it cannot be resolved
  *  synchronously (old messages are not in our caches yet): onPress resolves it and says so if it does not fit. */
 function visibleHangul(ctx: Phoenix.MessageContext) {
     const m = resolveMessage(ctx);
-    return m ? isKoreanFromOther(m, ctx) : true;
+    return m ? isKoreanMessage(m) : true;
 }
 
 /** Like visibleHangul but needs a known Korean message (for rows that depend on a cached translation). */
 function visibleKnownHangul(ctx: Phoenix.MessageContext) {
     const m = resolveMessage(ctx);
-    return !!m && isKoreanFromOther(m, ctx);
+    return !!m && isKoreanMessage(m);
 }
 
 function withMessage(fn: (m: CachedMessage, ctx: Phoenix.MessageContext) => void) {
@@ -926,8 +929,7 @@ function withKoreanMessage(fn: (m: CachedMessage, ctx: Phoenix.MessageContext) =
                 const found = await messageFromCache(ctx.messageId, ctx.channelId);
                 if (found) m = found.channel_id ? found : { ...found, channel_id: ctx.channelId ?? "" };
             }
-            if (m && !ctx.currentUserId && !meSettled) await meReady;
-            if (!m || !isKoreanFromOther(m, ctx)) {
+            if (!m || !isKoreanMessage(m)) {
                 phoenix.ui.toast("韓国語のメッセージではありません");
                 return;
             }

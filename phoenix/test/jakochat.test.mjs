@@ -300,7 +300,7 @@ describe("incoming ko -> ja", () => {
         const translate = p.registrations.actions.find(a => a.label === "訳す");
         assert.equal(translate.visible(p.ctx(msg)), true);
         assert.equal(translate.visible(p.ctx(koMessage("1000000000000000206", "hello"))), false);
-        assert.equal(translate.visible(p.ctx(koMessage("1000000000000000207", "안녕", { author: { id: ME, username: "me" } }))), false);
+        assert.equal(translate.visible(p.ctx(koMessage("1000000000000000207", "안녕", { author: { id: ME, username: "me" } }))), true);
         translate.onPress(p.ctx(msg));
         await tick();
         assert.equal(p.calls.fetch.length, 1);
@@ -356,6 +356,40 @@ describe("incoming ko -> ja", () => {
         const off = loadPlugin({ storage: channelOn(), settings: { showOriginalOnOwn: false } });
         await off.send(CHANNEL, { content: JA });
         assert.equal(off.trAccessory.opts.render(off.ctx(own)), null);
+    });
+
+    it("own Korean message: 訳す / 解説 work on demand, original stays above the translation, auto does not translate it", async () => {
+        const own = koMessage("1000000000000000214", "내일 같이 게임하자", { author: { id: ME, username: "me" } });
+        const p = loadPlugin({ storage: channelOn({ auto: [CHANNEL] }), fetch: () => apiOk("明日一緒にゲームしよう") });
+        // auto channel: rendering an own message never requests a translation
+        assert.equal(p.trAccessory.opts.render(p.ctx(own)), null);
+        await tick();
+        assert.equal(p.calls.fetch.length, 0);
+
+        const tr = p.registrations.actions.find(a => a.label === "訳す");
+        const ex = p.registrations.actions.find(a => a.label === "解説");
+        assert.equal(tr.visible(p.ctx(own)), true);
+        assert.equal(ex.visible(p.ctx(own)), true);
+        await tr.onPress(p.ctx(own));
+        await tick();
+        assert.equal(p.calls.fetch.length, 1);
+        assert.match(p.trAccessory.opts.render(p.ctx(own)).text, /^明日一緒にゲームしよう\n（日本語訳/);
+        await ex.onPress(p.ctx(own));
+        await tick();
+        assert.equal(p.calls.fetch.length, 2);
+        assert.match(p.exAccessory.opts.render(p.ctx(own)).text, /解説/);
+    });
+
+    it("own message with a stored original also shows the translation after 訳す", async () => {
+        const p = loadPlugin({ storage: channelOn(), fetch: () => apiOk("내일 같이 게임하자") });
+        await p.send(CHANNEL, { content: JA });
+        const own = koMessage("1000000000000000215", "내일 같이 게임하자", { author: { id: ME, username: "me" } });
+        assert.equal(p.trAccessory.opts.render(p.ctx(own)), `（${JA}）`);
+        await p.registrations.actions.find(a => a.label === "訳す").onPress(p.ctx(own));
+        await tick();
+        const out = p.trAccessory.opts.render(p.ctx(own));
+        assert.ok(out.text.startsWith(`（${JA}）\n`), out.text);
+        assert.match(out.text, /日本語訳/);
     });
 });
 
@@ -519,13 +553,13 @@ describe("desktop Phoenix contexts (messageId only, read from Phoenix's cache)",
     it("isOwn uses discord.me() when ctx.currentUserId is null", async () => {
         const mine = koMessage("1000000000000000604", "내일 같이 게임하자", { channel_id: DM, author: { id: ME, username: "me" } });
         const p = loadPlugin({ storage: channelOn({ auto: [DM] }), sql: fakeStore({ messages: [mine] }), fetch: () => apiOk("x") });
-        // an own Korean message must not be treated as incoming (no translation request)
+        // an own Korean message must not be auto-translated (no translation request)
         assert.equal(await p.trAccessory.opts.render(p.desktopCtx(mine)), null);
         await tick();
         assert.equal(p.calls.fetch.length, 0);
         assert.ok(p.calls.me >= 1);
         const action = p.registrations.actions.find(a => a.label === "訳す");
-        assert.equal(action.visible({ ...p.ctx(mine), currentUserId: null }), false);
+        assert.equal(action.visible({ ...p.ctx(mine), currentUserId: null }), true);
     });
 
     it("account switch refreshes the user id", async () => {
@@ -534,7 +568,7 @@ describe("desktop Phoenix contexts (messageId only, read from Phoenix's cache)",
         await tick();
         p.accountSwitch[0](OTHER);
         const action = p.registrations.actions.find(a => a.label === "訳す");
-        assert.equal(action.visible({ ...p.ctx(msg), currentUserId: null }), false); // now it is "my" message
+        assert.equal(action.visible({ ...p.ctx(msg), currentUserId: null }), true); // own messages qualify too
     });
 
     it("composer press after such a render opens the menu for that channel, labelled from the channels row", async () => {
@@ -693,7 +727,7 @@ describe("desktop Phoenix contexts (messageId only, read from Phoenix's cache)",
         const p = loadPlugin({ me: null, sql: withMeta({ me: { id: ME } }, fakeStore({ messages: [mine] })), fetch: () => apiOk("x") });
         await tick(20);
         const action = p.registrations.actions.find(a => a.label === "訳す");
-        assert.equal(action.visible({ ...p.ctx(mine), currentUserId: null }), false);
+        assert.equal(action.visible({ ...p.ctx(mine), currentUserId: null }), true);
     });
 
     it("訳す / 解説 are visible when the message cannot be resolved, and onPress resolves it via the store", async () => {
@@ -712,14 +746,14 @@ describe("desktop Phoenix contexts (messageId only, read from Phoenix's cache)",
         await tick(20);
         assert.equal(p.calls.fetch.length, 1);
         assert.equal(p.calls.toasts.length, 0);
-        // once loaded, an own message is hidden again
+        // own messages qualify as well
         const own = { ...ctx, currentUserId: msg.author.id };
-        assert.equal(tr.visible(own), false);
+        assert.equal(tr.visible(own), true);
     });
 
-    it("訳す on a non-Korean (or own, or missing) message toasts and does not call the API", async () => {
+    it("訳す on a non-Korean (or missing) message toasts and does not call the API", async () => {
         const ja = koMessage("1000000000000000612", "こんにちは", { channel_id: DM });
-        const own = koMessage("1000000000000000613", "안녕", { channel_id: DM, author: { id: ME, username: "me" } });
+        const own = koMessage("1000000000000000613", "こんにちは", { channel_id: DM, author: { id: ME, username: "me" } });
         const p = loadPlugin({ sql: fakeStore({ messages: [ja, own] }) });
         const tr = p.registrations.actions.find(a => a.label === "訳す");
         const ex = p.registrations.actions.find(a => a.label === "解説");
