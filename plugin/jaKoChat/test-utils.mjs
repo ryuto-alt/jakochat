@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { buildExplainSystem, buildJaToKoSystem, buildKoToJaSystem } from "./prompts.ts";
-import { parseGlossary, applyGlossaryJa, fixGlossaryKo, fixGlossaryJa, makePrefetchKey, prefetchKeyMatches, throttleReady, countTextLength, hasLaughter, hashText, pickReceiveModel, replaceChoseongReplies, stripAddedLaughter, stripNonText, sanitizeOutput, looksContaminated, shouldLog, logFileName, buildResultLine, buildFeedbackLine, feedbackKey } from "./utils.ts";
+import { parseGlossary, applyGlossaryJa, fixGlossaryKo, fixGlossaryJa, makePrefetchKey, prefetchKeyMatches, throttleReady, countTextLength, hasLaughter, hashText, pickReceiveModel, replaceChoseongReplies, stripAddedLaughter, stripNonText, sanitizeOutput, looksContaminated, shouldLog, logFileName, buildResultLine, buildFeedbackLine, feedbackKey, splitText, splitForSend, mapLimit, translateInChunks, scaledTimeoutMs, LONG_SPLIT_CHARS, MESSAGE_LIMIT } from "./utils.ts";
 const a = n => "가".repeat(n);
 const pick = n => pickReceiveModel(countTextLength(a(n)), 40);
 for (const n of [0, 1, 9, 10, 39]) assert.equal(pick(n), "claude-sonnet-5-5");
@@ -128,3 +128,145 @@ console.log("all ok");
     assert.equal(fixGlossaryJa("워니가 왔어", "워니が来たよ", []), "워니が来たよ");
 }
 console.log("glossary ok");
+
+// ---------- long text splitting ----------
+{
+    const roundTrip = (text, limit, opts) => {
+        const cs = splitText(text, limit, opts);
+        assert.equal(cs.map(c => c.text + c.sep).join(""), text, "round trip");
+        for (const c of cs) {
+            assert.ok(c.text.length > 0, "no empty chunk");
+            assert.ok(c.text.length <= limit, `chunk ${c.text.length} > ${limit}`);
+        }
+        return cs;
+    };
+    assert.deepEqual(splitText("", 10), []);
+    assert.deepEqual(splitText("short", 10), [{ text: "short", sep: "" }]);
+
+    // blank line beats newline beats sentence end beats space
+    const p1 = "あ".repeat(30), p2 = "い".repeat(30);
+    let cs = roundTrip(`${p1}\n\n${p2}`, 40);
+    assert.deepEqual(cs, [{ text: p1, sep: "\n\n" }, { text: p2, sep: "" }]);
+    cs = roundTrip(`${p1}\n${p2}\n${"う".repeat(30)}`, 40);
+    assert.equal(cs[0].text, p1);
+    assert.equal(cs[0].sep, "\n");
+    cs = roundTrip(`${"あ".repeat(20)}\n${"い".repeat(10)}。${"う".repeat(5)}。${"え".repeat(30)}`, 40);
+    assert.equal(cs[0].text, "あ".repeat(20), "newline beats a later sentence end");
+    cs = roundTrip(`${"い".repeat(10)}。${"う".repeat(5)}。${"え".repeat(30)}`, 40);
+    assert.equal(cs[0].text, "い".repeat(10) + "。" + "う".repeat(5) + "。", "last sentence end in range beats hard cut");
+    // newline preferred over a later sentence end
+    cs = roundTrip(`${"あ".repeat(15)}\n${"い".repeat(10)}。${"う".repeat(30)}`, 40);
+    assert.equal(cs[0].text, "あ".repeat(15), "newline beats sentence end");
+    // sentence end
+    cs = roundTrip(`${"あ".repeat(20)}。${"い".repeat(30)}`, 40);
+    assert.equal(cs[0].text, "あ".repeat(20) + "。");
+    assert.equal(cs[0].sep, "");
+    cs = roundTrip("Hello world. This is a long sentence that keeps going on and on", 30);
+    assert.equal(cs[0].text, "Hello world.");
+    assert.equal(cs[0].sep, " ");
+    cs = roundTrip("hello wor.ld and a-very-long-word-without-any-break-at-all", 20);
+    assert.equal(cs[0].text, "hello wor.ld and");
+    // Korean sentence end then space
+    cs = roundTrip("오늘은 날씨가 좋아요 그래서 밖에 나가서 놀았어요 정말 즐거웠어요", 25);
+    assert.ok(cs[0].text.endsWith("요"), cs[0].text);
+    assert.equal(cs[0].sep, " ");
+    // space
+    cs = roundTrip("aaaa bbbb cccc dddd eeee ffff", 12);
+    assert.equal(cs[0].text, "aaaa bbbb");
+    // hard cut
+    cs = roundTrip("x".repeat(25), 10);
+    assert.deepEqual(cs.map(c => c.text.length), [10, 10, 5]);
+    // surrogate pairs are never broken
+    const emoji = "😀".repeat(21);
+    cs = roundTrip(emoji, 10);
+    for (const c of cs) assert.ok(!/[\ud800-\udbff]$/.test(c.text) && !/^[\udc00-\udfff]/.test(c.text));
+    assert.equal(cs.map(c => c.text).join(""), emoji);
+    cs = roundTrip("a" + "😀".repeat(10), 4);
+    for (const c of cs) assert.ok(!/[\ud800-\udbff]$/.test(c.text) && !/^[\udc00-\udfff]/.test(c.text));
+    // CRLF, whitespace runs, trailing whitespace
+    roundTrip(`${p1}\r\n\r\n${p2}\r\n${p1}   \n  ${p2}   `, 40);
+    cs = roundTrip(`${p1}\r\n\r\n${p2}`, 40);
+    assert.equal(cs[0].text, p1);
+    assert.equal(cs[0].sep, "\r\n\r\n");
+    roundTrip("  " + "x".repeat(30) + "      " + "y".repeat(30) + "  ", 20);
+    // a long random mix keeps every invariant
+    {
+        const parts = ["こんにちは。", "今日はいい天気ですね！", "\n", "\n\n", " ", "hello world. ", "안녕하세요 반갑습니다 ", "😀", "草", "```js\ncode here\n```", "　"];
+        let seed = 12345;
+        const rnd = n => (seed = (seed * 1103515245 + 12345) & 0x7fffffff) % n;
+        for (let t = 0; t < 200; t++) {
+            let s = "";
+            const n = 5 + rnd(120);
+            for (let i = 0; i < n; i++) s += parts[rnd(parts.length)];
+            for (const limit of [7, 40, 600]) {
+                roundTrip(s, limit);
+                roundTrip(s, limit, { avoidCodeBlocks: true });
+            }
+        }
+    }
+
+    // code blocks: avoided when another boundary exists
+    const code = "```\n" + "line of code\n".repeat(10) + "```";
+    const doc = `${"あ".repeat(20)}\n\n${code}\n\n${"い".repeat(20)}`;
+    cs = roundTrip(doc, code.length + 10, { avoidCodeBlocks: true });
+    for (const c of cs) assert.equal((c.text.match(/```/g) ?? []).length % 2, 0, "no split inside a code block: " + JSON.stringify(c.text));
+    // but still splits when a block alone is too long
+    roundTrip("```\n" + "x\n".repeat(100) + "```", 50, { avoidCodeBlocks: true });
+
+    // splitForSend
+    assert.deepEqual(splitForSend("あ".repeat(2000)), ["あ".repeat(2000)]);
+    const sendPieces = splitForSend(("안녕하세요. " + "가".repeat(500) + "\n").repeat(8));
+    assert.ok(sendPieces.length >= 2);
+    for (const p of sendPieces) assert.ok(p.length > 0 && p.length <= MESSAGE_LIMIT);
+    assert.equal(splitForSend("a".repeat(4001)).length, 3);
+
+    // mapLimit: order kept, concurrency capped
+    {
+        let inflight = 0, peak = 0;
+        const out = await mapLimit([1, 2, 3, 4, 5, 6, 7, 8, 9], 4, async (x, i) => {
+            inflight++; peak = Math.max(peak, inflight);
+            await new Promise(r => setTimeout(r, 5 + (9 - x)));
+            inflight--;
+            return x * 10 + i;
+        });
+        assert.deepEqual(out, [10, 21, 32, 43, 54, 65, 76, 87, 98]);
+        assert.equal(peak, 4);
+        assert.deepEqual(await mapLimit([], 4, async x => x), []);
+    }
+
+    // translateInChunks
+    {
+        const calls = [];
+        const upper = async (t, i, n) => { calls.push([t, i, n]); return { ok: true, text: `[${t.length}]`, timing: { x: i } }; };
+        const shortText = "あ".repeat(LONG_SPLIT_CHARS);
+        let r = await translateInChunks(shortText, upper);
+        assert.deepEqual(calls, [[shortText, 0, 1]]);
+        assert.equal(r.text, `[${LONG_SPLIT_CHARS}]`);
+
+        calls.length = 0;
+        const line = "あ".repeat(299) + "。";
+        const long = [line, line, line, line, line].join("\n");
+        r = await translateInChunks(long, upper);
+        assert.equal(r.ok, true);
+        assert.equal(calls.length, 5);
+        assert.equal(r.text, ["[300]", "[300]", "[300]", "[300]", "[300]"].join("\n"));
+
+        // failure of any chunk fails the whole translation
+        calls.length = 0;
+        r = await translateInChunks(long, async (t, i) => i === 2 ? { ok: false, error: "boom" } : { ok: true, text: "x" });
+        assert.deepEqual(r, { ok: false, error: "boom" });
+
+        // no separator in the source: pieces are joined by a space
+        r = await translateInChunks("あ".repeat(1300), async t => ({ ok: true, text: "k" }));
+        assert.equal(r.text, "k k k");
+    }
+
+    // timeouts
+    assert.equal(scaledTimeoutMs(0, 30_000, 120_000), 30_000);
+    assert.equal(scaledTimeoutMs(100, 30_000, 120_000), 34_000);
+    assert.equal(scaledTimeoutMs(1000, 30_000, 120_000), 70_000);
+    assert.equal(scaledTimeoutMs(100_000, 30_000, 120_000), 120_000);
+    assert.equal(scaledTimeoutMs(1000, 60_000, 180_000), 100_000);
+    assert.equal(scaledTimeoutMs(100_000, 60_000, 180_000), 180_000);
+}
+console.log("long text ok");

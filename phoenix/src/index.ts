@@ -11,7 +11,8 @@ import {
 import {
     applyGlossaryJa, buildFeedbackLine, buildResultLine, countTextLength, feedbackKey, fixGlossaryJa, fixGlossaryKo,
     type GlossaryEntry, hasHangul, hasLaughter, hashText, logFileName, looksContaminated, modelLabel, parseGlossary,
-    pickReceiveModel, replaceChoseongReplies, shouldLog, shouldTranslateOutgoing, stripAddedLaughter
+    pickReceiveModel, replaceChoseongReplies, shouldLog, shouldTranslateOutgoing, splitForSend, stripAddedLaughter,
+    translateInChunks
 } from "../../plugin/jaKoChat/utils";
 import { translate, type TranslateResult } from "./api";
 import { clearContext, deleteMessage, getContext, latestOtherAuthorName, type CachedMessage, updateMessageContent, upsertMessage } from "./context";
@@ -20,7 +21,6 @@ import { channelLabelFromStore, clearStoreCache, forgetMessage, meFromStore, mes
 
 declare const __VERSION__: string;
 
-const MESSAGE_LIMIT = 2000;
 const SEND_BUDGET_MS = 55_000; // phoenix.discord.onRequest drops a request after 60s
 const TINT_ON = 0xff5865f2;
 const TINT_ERROR = 0xffed4245;
@@ -223,6 +223,11 @@ async function callTranslate(system: string, user: string, model: string, qualit
     }
 }
 
+/** Like callTranslate, but a long `text` is split and translated in parallel chunks (each with the same system prompt and context). */
+function callTranslateText(system: string, text: string, context: ContextLine[], model: string, quality: "fast" | "accurate", deadline?: number): Promise<Result> {
+    return translateInChunks(text, chunk => callTranslate(system, buildUserMessage(chunk, context), model, quality, deadline));
+}
+
 async function buildJaToKoRequest(text: string, channelId: string) {
     const glossary = getGlossary();
     const system = buildJaToKoSystem({
@@ -235,20 +240,20 @@ async function buildJaToKoRequest(text: string, channelId: string) {
     });
     const context = (await getContext(channelId, settings.contextMessages))
         .map(c => ({ ...c, text: applyGlossaryJa(c.text, glossary) }));
-    const user = buildUserMessage(applyGlossaryJa(text, glossary), context);
+    const source = applyGlossaryJa(text, glossary);
     const model: string = settings.sendModel ?? "claude-sonnet-5-5";
-    return { system, user, model, original: text, glossary };
+    return { system, source, context, model, original: text, glossary };
 }
 
 async function translateJaToKo(req: Awaited<ReturnType<typeof buildJaToKoRequest>>, deadline: number): Promise<Result> {
-    const res = await callTranslate(req.system, req.user, req.model, "fast", deadline);
+    const res = await callTranslateText(req.system, req.source, req.context, req.model, "fast", deadline);
     if (!res.ok || !req.glossary.length) return res;
     const fixed = fixGlossaryKo(req.original, res.text, req.glossary);
     if (!fixed.missing.length) return { ...res, text: fixed.text };
     // one retry with an explicit requirement; never block sending
     if (deadline - Date.now() < 5000) return { ...res, text: fixed.text };
     const system = `${req.system}\n\nThe translation must contain: ${fixed.missing.join(", ")}`;
-    const retry = await callTranslate(system, req.user, req.model, "fast", deadline);
+    const retry = await callTranslateText(system, req.source, req.context, req.model, "fast", deadline);
     if (!retry.ok) return { ...res, text: fixed.text };
     return { ...retry, text: fixGlossaryKo(req.original, retry.text, req.glossary).text };
 }
@@ -261,7 +266,7 @@ async function translateKoToJa(message: CachedMessage, model: string, context: C
         customInstructions: settings.customInstructions,
         glossary
     });
-    const res = await callTranslate(system, buildUserMessage(message.content, context), model, "accurate");
+    const res = await callTranslateText(system, message.content, context, model, "accurate");
     if (!res.ok || !glossary.length) return res;
     return { ...res, text: fixGlossaryJa(message.content, res.text, glossary) };
 }
@@ -843,6 +848,36 @@ interface SendBody {
     [key: string]: unknown;
 }
 
+/** Exact `${channelId}\0${content}` of follow-up pieces we are posting right now; they must not be translated again. */
+const pendingFollowUps = new Set<string>();
+const followUpKey = (channelId: string, content: string) => `${channelId}\u0000${content}`;
+
+/** Posts the remaining pieces of a long translation one after another (content only: no reply or other fields). */
+async function sendFollowUps(channelId: string, pieces: string[]) {
+    let sent = 0;
+    try {
+        await phoenix.sleep(400); // let the first piece go out first
+        for (const piece of pieces) {
+            const key = followUpKey(channelId, piece);
+            pendingFollowUps.add(key);
+            try {
+                const res = await phoenix.discord.post(`/channels/${channelId}/messages`, { content: piece });
+                if (!res.ok) break;
+                sent++;
+            } finally {
+                pendingFollowUps.delete(key);
+            }
+        }
+    } catch (e) {
+        phoenix.log.warn("follow-up send failed", e instanceof Error ? e.message : String(e));
+    }
+    if (sent < pieces.length) {
+        try {
+            phoenix.ui.toast(`長文の続き${pieces.length - sent}件（全${pieces.length + 1}件中）を送信できませんでした。`);
+        } catch { }
+    }
+}
+
 async function onSendRequest(req: Phoenix.InterceptedRequest): Promise<Phoenix.RequestHookResult> {
     // Any unexpected exception here would let the Japanese original through, so never throw.
     try {
@@ -852,6 +887,9 @@ async function onSendRequest(req: Phoenix.InterceptedRequest): Promise<Phoenix.R
         // multipart bodies (and anything else that is not JSON) pass through untouched
         const body = req.json<SendBody>();
         if (!body || typeof body !== "object" || typeof body.content !== "string") return;
+
+        // follow-up pieces posted by sendFollowUps: already Korean, send as they are
+        if (pendingFollowUps.delete(followUpKey(channelId, body.content))) return;
 
         noteOpenChannel(channelId);
         if (!isChannelEnabled(channelId)) return;
@@ -874,17 +912,16 @@ async function onSendRequest(req: Phoenix.InterceptedRequest): Promise<Phoenix.R
             phoenix.ui.toast(`韓国語翻訳に失敗: ${res.error}`);
             return false;
         }
-        if (res.text.length > MESSAGE_LIMIT) {
-            phoenix.ui.toast(`翻訳結果が${MESSAGE_LIMIT}文字を超えています（${res.text.length}文字）。文を短くしてください。`);
-            return false;
-        }
         let text = res.text;
         if (!hasLaughter(original)) text = stripAddedLaughter(text);
         if (getRelation(channelId) === "partner" || settings.slangLevel !== "high") text = replaceChoseongReplies(text);
         if (!text.trim()) text = res.text;
-        saveOriginal(channelId, text, original);
-        phoenix.log.info("send translated", { model: tr.model, ...(res.timing ?? {}) });
-        return { body: { ...body, content: text } };
+        // over the Discord limit: the first piece replaces this message, the rest follow as separate messages
+        const pieces = splitForSend(text);
+        for (const piece of pieces) saveOriginal(channelId, piece, original);
+        phoenix.log.info("send translated", { model: tr.model, pieces: pieces.length, ...(res.timing ?? {}) });
+        if (pieces.length > 1) void sendFollowUps(channelId, pieces.slice(1));
+        return { body: { ...body, content: pieces[0] } };
     } catch (e) {
         try {
             phoenix.ui.toast(`JaKoChat内部エラー: ${e instanceof Error ? e.message : String(e)}`);

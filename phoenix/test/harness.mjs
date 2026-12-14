@@ -45,7 +45,7 @@ function fetchResponse({ status, body }) {
  * @param {any[]} [o.page] what GET /channels/x/messages returns
  */
 export function loadPlugin(o = {}) {
-    const calls = { fetch: [], logs: [], toasts: [], gets: [], copies: [], chooses: [], sheets: [], sql: [], me: 0 };
+    const calls = { fetch: [], posts: [], logs: [], toasts: [], gets: [], copies: [], chooses: [], sheets: [], sql: [], me: 0 };
     const accountSwitch = [];
     const store = new Map(Object.entries(o.storage ?? {}).map(([k, v]) => [k, JSON.parse(JSON.stringify(v))]));
     const storageWrites = [];
@@ -122,6 +122,22 @@ export function loadPlugin(o = {}) {
             async get(path) {
                 calls.gets.push(path);
                 return fetchResponse({ status: 200, body: o.page ?? [] });
+            },
+            // plugin-originated request: goes through the request hooks first, like Sunbird's real client
+            async post(path, body) {
+                const json = typeof body === "string" ? body : JSON.stringify(body ?? {});
+                const req = { method: "POST", path, body: json, json() { try { return JSON.parse(json); } catch { return null; } } };
+                calls.posts.push({ path, body: JSON.parse(json), hooked: undefined });
+                const entry = calls.posts.at(-1);
+                for (const hook of registrations.requestHooks) {
+                    if (hook.filter.pathSuffix && !path.endsWith(hook.filter.pathSuffix)) continue;
+                    const r = await hook.handler(req);
+                    entry.hooked = plain(r);
+                    if (r === false) return fetchResponse({ status: 400, body: {} });
+                    if (r && r.body) entry.body = plain(r.body);
+                }
+                const out = o.post ? await o.post(path, entry.body, calls.posts.length) : { status: 200, body: { id: "9" } };
+                return fetchResponse(out);
             }
         },
         ui: {

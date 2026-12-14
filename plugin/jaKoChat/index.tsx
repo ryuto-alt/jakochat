@@ -9,7 +9,7 @@ import * as DataStore from "@api/DataStore";
 import { showNotification } from "@api/Notifications";
 import { definePluginSettings } from "@api/Settings";
 import { classNameFactory } from "@utils/css";
-import { insertTextIntoChatInputBox } from "@utils/discord";
+import { insertTextIntoChatInputBox, sendMessage } from "@utils/discord";
 import { classes } from "@utils/misc";
 import { relaunch } from "@utils/native";
 import definePlugin, { IconComponent, OptionType, PluginNative } from "@utils/types";
@@ -18,7 +18,7 @@ import { ChannelStore, ContextMenuApi, DraftType, GuildStore, Menu, MessageStore
 
 import { BUILD_VERSION } from "./buildVersion";
 import { buildExplainSystem, buildJaToKoSystem, buildKoToJaSystem, buildUserMessage, ContextLine, Gender, Relation } from "./prompts";
-import { applyGlossaryJa, fixGlossaryJa, fixGlossaryKo, GlossaryEntry, parseGlossary, buildFeedbackLine, buildResultLine, countTextLength, feedbackKey, hasLaughter, shouldLog, hashText, looksContaminated, makePrefetchKey, modelLabel, pickReceiveModel, PrefetchKey, prefetchKeyMatches, replaceChoseongReplies, shouldTranslateOutgoing, hasHangul, stripAddedLaughter, throttleReady } from "./utils";
+import { applyGlossaryJa, fixGlossaryJa, fixGlossaryKo, GlossaryEntry, parseGlossary, buildFeedbackLine, buildResultLine, countTextLength, feedbackKey, hasLaughter, shouldLog, hashText, looksContaminated, makePrefetchKey, modelLabel, pickReceiveModel, PrefetchKey, prefetchKeyMatches, replaceChoseongReplies, shouldTranslateOutgoing, hasHangul, stripAddedLaughter, throttleReady, splitForSend, translateInChunks } from "./utils";
 
 const Native = VencordNative.pluginHelpers.JaKoChat as PluginNative<typeof import("./native")>;
 
@@ -143,7 +143,9 @@ const settings = definePluginSettings({
 
 // ---------- helpers ----------
 
-const MESSAGE_LIMIT = 2000;
+/** Exact `${channelId}\0${content}` of follow-up pieces being sent by us right now; they must not be translated again. */
+const pendingFollowUps = new Set<string>();
+const followUpKey = (channelId: string, content: string) => `${channelId}\u0000${content}`;
 
 function isChannelEnabled(channelId: string) {
     return (settings.store.enabledChannels as string[]).includes(channelId);
@@ -229,6 +231,12 @@ async function callTranslate(system: string, user: string, model: string, qualit
     }
 }
 
+/** Like callTranslate, but a long `text` is split and translated in parallel chunks (each with the same system prompt and context). */
+function callTranslateText(system: string, text: string, context: ContextLine[], model: string, quality: "fast" | "accurate", requestId?: string): Promise<Result> {
+    return translateInChunks(text, (chunk, i, total) =>
+        callTranslate(system, buildUserMessage(chunk, context), model, quality, requestId && total > 1 ? `${requestId}#${i}` : requestId));
+}
+
 function getGlossary(): GlossaryEntry[] {
     return parseGlossary(settings.store.nameGlossary);
 }
@@ -244,19 +252,20 @@ function buildJaToKoRequest(text: string, channelId: string) {
         glossary
     });
     const context = getContext(channelId).map(c => ({ ...c, text: applyGlossaryJa(c.text, glossary) }));
-    const user = buildUserMessage(applyGlossaryJa(text, glossary), context);
+    const source = applyGlossaryJa(text, glossary);
+    const user = buildUserMessage(source, context);
     const model: string = settings.store.sendModel ?? "claude-sonnet-5-5";
-    return { system, user, model, key: makePrefetchKey(model, system, user), original: text, glossary };
+    return { system, user, source, context, model, key: makePrefetchKey(model, system, user), original: text, glossary };
 }
 
 async function translateJaToKo(req: ReturnType<typeof buildJaToKoRequest>, requestId?: string): Promise<Result> {
-    const res = await callTranslate(req.system, req.user, req.model, "fast", requestId);
+    const res = await callTranslateText(req.system, req.source, req.context, req.model, "fast", requestId);
     if (!res.ok || !req.glossary.length) return res;
     const fixed = fixGlossaryKo(req.original, res.text, req.glossary);
     if (!fixed.missing.length) return { ...res, text: fixed.text };
     // one retry with an explicit requirement; never block sending
     const system = `${req.system}\n\nThe translation must contain: ${fixed.missing.join(", ")}`;
-    const retry = await callTranslate(system, req.user, req.model, "fast");
+    const retry = await callTranslateText(system, req.source, req.context, req.model, "fast");
     if (!retry.ok) return { ...res, text: fixed.text };
     return { ...retry, text: fixGlossaryKo(req.original, retry.text, req.glossary).text };
 }
@@ -352,12 +361,7 @@ function onDraftChange(e: { channelId?: string; draft?: string; draftType?: numb
 async function translateKoToJa(message: Message, model: string, context: ContextLine[]): Promise<Result> {
     const glossary = getGlossary();
     const system = buildKoToJaSystem({ relation: getRelation(message.channel_id), gender: getGender(message.channel_id), customInstructions: settings.store.customInstructions, glossary });
-    const res = await callTranslate(
-        system,
-        buildUserMessage(message.content, context),
-        model,
-        "accurate"
-    );
+    const res = await callTranslateText(system, message.content, context, model, "accurate");
     if (!res.ok || !glossary.length) return res;
     return { ...res, text: fixGlossaryJa(message.content, res.text, glossary) };
 }
@@ -458,6 +462,29 @@ function restoreDraft(original: string) {
     }, 150);
 }
 
+/** Sends the remaining pieces of a long translation one after another (only content, no reply or other fields). */
+async function sendFollowUps(channelId: string, pieces: string[]) {
+    let sent = 0;
+    try {
+        await new Promise(r => setTimeout(r, 400)); // let the first piece go out first
+        for (const piece of pieces) {
+            const key = followUpKey(channelId, piece);
+            pendingFollowUps.add(key);
+            try {
+                const res: any = await sendMessage(channelId, { content: piece });
+                if (res && res.ok === false) break;
+                sent++;
+            } finally {
+                pendingFollowUps.delete(key);
+            }
+        }
+    } catch (e) {
+        console.error("[JaKoChat] follow-up send failed", e);
+    }
+    if (sent < pieces.length)
+        showToast({ text: `長文の続き${pieces.length - sent}件（全${pieces.length + 1}件中）を送信できませんでした。`, variant: "critical" });
+}
+
 // ---------- original (ja) store for own translated messages ----------
 
 const ORIGINALS_DS_KEY = "JaKoChat_originals";
@@ -477,10 +504,13 @@ function persistOriginals() {
     DataStore.set(ORIGINALS_DS_KEY, [...originals.entries()]).catch(() => { });
 }
 
-function saveOriginal(channelId: string, translated: string, original: string) {
-    const key = originalKey(channelId, translated);
-    originals.delete(key);
-    originals.set(key, original);
+/** `translated` may be several pieces of one long message; each maps to the same original. */
+function saveOriginal(channelId: string, translated: string | string[], original: string) {
+    for (const piece of Array.isArray(translated) ? translated : [translated]) {
+        const key = originalKey(channelId, piece);
+        originals.delete(key);
+        originals.set(key, original);
+    }
     while (originals.size > ORIGINALS_MAX) {
         const oldest = originals.keys().next().value;
         if (oldest === undefined) break;
@@ -932,6 +962,9 @@ export default definePlugin({
     async onBeforeMessageSend(channelId, msg) {
         // Any unexpected exception here would let the Japanese original through, so never throw.
         try {
+            // follow-up pieces of a long translation sent by sendFollowUps: already Korean, send as they are
+            if (pendingFollowUps.delete(followUpKey(channelId, msg.content))) return;
+
             if (!isChannelEnabled(channelId)) return;
 
             const original = msg.content;
@@ -985,17 +1018,15 @@ export default definePlugin({
                 restoreDraft(original);
                 return { cancel: true };
             }
-            if (res.text.length > MESSAGE_LIMIT) {
-                showToast({ text: `翻訳結果が${MESSAGE_LIMIT}文字を超えています（${res.text.length}文字）。文を短くしてください。`, variant: "critical" });
-                restoreDraft(original);
-                return { cancel: true };
-            }
             let text = res.text;
             if (!hasLaughter(original)) text = stripAddedLaughter(text);
             if (getRelation(channelId) === "partner" || settings.store.slangLevel !== "high") text = replaceChoseongReplies(text);
             if (!text.trim()) text = res.text;
-            msg.content = text;
-            saveOriginal(channelId, text, original);
+            // over the Discord limit: the first piece replaces this message, the rest follow as separate messages
+            const pieces = splitForSend(text);
+            msg.content = pieces[0];
+            saveOriginal(channelId, pieces, original);
+            if (pieces.length > 1) void sendFollowUps(channelId, pieces.slice(1));
         } catch (e) {
             showToast({ text: `JaKoChat内部エラー: ${e instanceof Error ? e.message : String(e)}`, variant: "critical" });
             return { cancel: true };

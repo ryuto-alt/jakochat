@@ -3,7 +3,7 @@
  * Mirrors translateViaApi in plugin/jaKoChat/native.ts, but over phoenix.fetch (QuickJS has no SDK).
  */
 
-import { sanitizeOutput } from "../../plugin/jaKoChat/utils";
+import { sanitizeOutput, scaledTimeoutMs } from "../../plugin/jaKoChat/utils";
 
 export interface TranslateRequest {
     apiKey: string;
@@ -30,9 +30,9 @@ export const API_URL = "https://api.anthropic.com/v1/messages";
 const OPUS = "claude-opus-5-5";
 const HAIKU = "claude-haiku-5-5";
 const FALLBACK_BETA = "server-side-fallback-2026-07-01";
-/** Same as the SDK client in native.ts: timeout 30s per attempt, maxRetries 1. */
+/** Same as the SDK client in native.ts: 30s per attempt (+40ms per input character, at most 120s), maxRetries 1. */
 const ATTEMPT_TIMEOUT_MS = 30_000;
-const DEFAULT_BUDGET_MS = 55_000;
+const MAX_ATTEMPT_TIMEOUT_MS = 120_000;
 const RETRY_DELAY_MS = 500;
 
 class TimeoutError extends Error { }
@@ -49,7 +49,7 @@ export function buildRequest(req: TranslateRequest): { headers: Record<string, s
     const accurate = req.quality === "accurate";
     const common: Record<string, unknown> = {
         model: req.model,
-        max_tokens: accurate ? 4096 : 1024,
+        max_tokens: accurate ? 16384 : 8192,
         system: [{ type: "text", text: req.system, cache_control: { type: "ephemeral" } }],
         messages: [{ role: "user", content: req.user }],
         output_config: {
@@ -132,7 +132,9 @@ interface ApiResponse {
 }
 
 async function post(req: TranslateRequest, startedAt: number): Promise<{ ok: true; data: ApiResponse; } | { ok: false; error: string; }> {
-    const budget = req.budgetMs ?? DEFAULT_BUDGET_MS;
+    const attemptMs = scaledTimeoutMs(req.user.length, ATTEMPT_TIMEOUT_MS, MAX_ATTEMPT_TIMEOUT_MS);
+    // no explicit budget (receive side, no hook limit): room for two attempts
+    const budget = req.budgetMs ?? attemptMs * 2 + RETRY_DELAY_MS;
     const { headers, body } = buildRequest(req);
     const payload = JSON.stringify(body);
     let lastError = "予期しないエラー: 応答がありません";
@@ -142,7 +144,7 @@ async function post(req: TranslateRequest, startedAt: number): Promise<{ ok: tru
         try {
             const res = await withTimeout(
                 phoenix.fetch(API_URL, { method: "POST", headers, body: payload }),
-                Math.min(ATTEMPT_TIMEOUT_MS, remaining)
+                Math.min(attemptMs, remaining)
             );
             if (res.ok) {
                 try {

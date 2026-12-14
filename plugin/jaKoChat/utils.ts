@@ -306,6 +306,167 @@ function hasJa(text: string, ja: string) {
     return foldKana(text).includes(foldKana(ja));
 }
 
+// ---------- long text: splitting, parallel chunks, timeouts ----------
+
+/** Discord's message length limit. */
+export const MESSAGE_LIMIT = 2000;
+/** Source texts longer than this are translated in chunks of at most this many characters. */
+export const LONG_SPLIT_CHARS = 600;
+/** Chunks translated at the same time. */
+export const MAX_PARALLEL_CHUNKS = 4;
+
+export interface TextChunk {
+    /** Never empty. */
+    text: string;
+    /** The whitespace that followed `text` in the original (empty after the last chunk and after a hard cut). */
+    sep: string;
+}
+
+const isWs = (c: string | undefined) => c !== undefined && /\s/.test(c);
+const isHigh = (c: string | undefined) => c !== undefined && c >= "\ud800" && c <= "\udbff";
+const isLow = (c: string | undefined) => c !== undefined && c >= "\udc00" && c <= "\udfff";
+const SENTENCE_CLOSERS = "。！？!?」』）)”’\"'…";
+
+/** True when a sentence ends right before index `e` (text[e - 1] is its last character). */
+function endsSentence(text: string, e: number): boolean {
+    const prev = text[e - 1];
+    const next = text[e];
+    if (next === undefined) return true;
+    if ("。！？．".includes(prev)) return !SENTENCE_CLOSERS.includes(next);
+    if ("」』）)".includes(prev) && "。！？!?".includes(text[e - 2] ?? "x") && !SENTENCE_CLOSERS.includes(next)) return true;
+    if ("!?.".includes(prev)) return isWs(next);
+    if ("다요죠까".includes(prev)) return next === " ";
+    return false;
+}
+
+function findBoundary(text: string, pos: number, limit: number, fences: number[] | undefined): number {
+    const min = Math.max(1, Math.floor(limit * 0.25));
+    const hi = pos + limit;
+    const insideFence = (e: number) => {
+        let n = 0;
+        for (const f of fences!) if (f < e) n++;
+        return n % 2 === 1;
+    };
+
+    // keeping a code block whole is worth a short chunk (second pass); otherwise tiny chunks are avoided
+    const passes = fences ? [[true, false], [true, true], [false, false]] : [[false, false]];
+    for (const [guarded, relaxed] of passes) {
+        const lo = relaxed ? pos + 1 : pos + min;
+        const ok = (e: number) => e >= lo && e <= hi && !(isHigh(text[e - 1]) && isLow(text[e])) && !(guarded && insideFence(e));
+        const settle = (e: number) => {
+            while (e > pos + 1 && isWs(text[e - 1])) e--;
+            return e;
+        };
+        const blank = /\r?\n[ \t]*\r?\n/y;
+        const finders: ((e: number) => boolean)[] = [
+            e => {
+                if (text[e] !== "\n" && !(text[e] === "\r" && text[e + 1] === "\n")) return false;
+                blank.lastIndex = e;
+                return blank.test(text);
+            },
+            e => (text[e] === "\n" && text[e - 1] !== "\r") || (text[e] === "\r" && text[e + 1] === "\n"),
+            e => endsSentence(text, e),
+            e => text[e] === " " || text[e] === "\t" || text[e] === "　"
+        ];
+        for (const found of finders) {
+            for (let e = hi; e >= lo; e--) {
+                if (ok(e) && found(e)) {
+                    const settled = settle(e);
+                    if (settled > pos) return settled;
+                }
+            }
+        }
+    }
+
+    let e = hi;
+    if (isHigh(text[e - 1]) && isLow(text[e])) e--;
+    return Math.max(e, pos + 1);
+}
+
+/**
+ * Splits `text` into chunks of at most `limit` UTF-16 units (separators not counted), preferring a blank line,
+ * then a newline, a sentence end, a space and finally a hard cut. `chunks.map(c => c.text + c.sep).join("")`
+ * is always `text`. With `avoidCodeBlocks`, a split inside a ``` block is made only when nothing else fits.
+ */
+export function splitText(text: string, limit: number, opts: { avoidCodeBlocks?: boolean; } = {}): TextChunk[] {
+    limit = Math.max(2, Math.floor(limit));
+    if (!text) return [];
+    if (text.length <= limit) return [{ text, sep: "" }];
+
+    const fences = opts.avoidCodeBlocks ? [...text.matchAll(/```/g)].map(m => m.index!) : undefined;
+    const chunks: TextChunk[] = [];
+    let pos = 0;
+    while (text.length - pos > limit) {
+        const e = findBoundary(text, pos, limit, fences);
+        let s = e;
+        while (s < text.length && isWs(text[s])) s++;
+        chunks.push({ text: text.slice(pos, e), sep: text.slice(e, s) });
+        pos = s;
+    }
+    if (pos < text.length) chunks.push({ text: text.slice(pos), sep: "" });
+    return chunks;
+}
+
+/** The pieces to send as separate Discord messages (each at most MESSAGE_LIMIT). A short text is returned as is. */
+export function splitForSend(text: string): string[] {
+    if (text.length <= MESSAGE_LIMIT) return [text];
+    return splitText(text, MESSAGE_LIMIT, { avoidCodeBlocks: true }).map(c => c.text);
+}
+
+/** Runs `fn` over `items` with at most `limit` in flight; results keep the order of `items`. */
+export async function mapLimit<T, R>(items: T[], limit: number, fn: (item: T, index: number) => Promise<R>): Promise<R[]> {
+    const out = new Array<R>(items.length);
+    let next = 0;
+    const worker = async () => {
+        while (next < items.length) {
+            const i = next++;
+            out[i] = await fn(items[i], i);
+        }
+    };
+    await Promise.all(Array.from({ length: Math.min(Math.max(1, limit), items.length) }, worker));
+    return out;
+}
+
+type ChunkOk = { ok: true; text: string; };
+type ChunkErr = { ok: false; error: string; };
+
+/**
+ * Translates `text` with `translateOne`. A text of at most LONG_SPLIT_CHARS makes one call, exactly as before.
+ * A longer one is split with splitText and the chunks run in parallel (at most MAX_PARALLEL_CHUNKS); the results
+ * are joined with the original separators. The first failure fails the whole translation.
+ */
+export async function translateInChunks<R extends ChunkOk | ChunkErr>(
+    text: string,
+    translateOne: (chunk: string, index: number, total: number) => Promise<R>
+): Promise<R> {
+    if (text.length <= LONG_SPLIT_CHARS) return translateOne(text, 0, 1);
+
+    const chunks = splitText(text, LONG_SPLIT_CHARS);
+    const parts = new Array<string>(chunks.length).fill("");
+    let first: (R & ChunkOk) | undefined;
+    let failure: (R & ChunkErr) | undefined;
+    await mapLimit(chunks, MAX_PARALLEL_CHUNKS, async (c, i) => {
+        if (failure) return;
+        if (!c.text.trim()) return;
+        const r = await translateOne(c.text, i, chunks.length);
+        if (!r.ok) {
+            failure ??= r as R & ChunkErr;
+            return;
+        }
+        parts[i] = r.text.trim();
+        first ??= r as R & ChunkOk;
+    });
+    if (failure) return failure;
+    if (!first) return { ok: false, error: "翻訳結果が空でした。" } as R;
+    const joined = chunks.map((c, i) => parts[i] + (i < chunks.length - 1 ? (c.sep || " ") : "")).join("");
+    return { ...first, text: joined };
+}
+
+/** clamp(base + 40 ms per character, base, max): how long one translation call may take. */
+export function scaledTimeoutMs(chars: number, baseMs: number, maxMs: number): number {
+    return Math.min(maxMs, Math.max(baseMs, baseMs + 40 * Math.max(0, chars)));
+}
+
 /** Replace glossary Japanese names in a Japanese text with their Korean form. */
 export function applyGlossaryJa(text: string, entries: GlossaryEntry[]): string {
     if (!entries.length || !text) return text;

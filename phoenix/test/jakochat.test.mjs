@@ -77,7 +77,7 @@ describe("outgoing ja -> ko", () => {
         });
         const b = JSON.parse(init.body);
         assert.equal(b.model, "claude-sonnet-5-5");
-        assert.equal(b.max_tokens, 1024);
+        assert.equal(b.max_tokens, 8192);
         assert.deepEqual(b.thinking, { type: "between_tools" });
         assert.equal(b.fallbacks, "default");
         assert.deepEqual(b.output_config, {
@@ -186,10 +186,78 @@ describe("outgoing ja -> ko", () => {
         assert.match(p.calls.toasts.at(-1), /タイムアウト/);
     });
 
-    it("rejects results over 2000 characters", async () => {
-        const p = loadPlugin({ storage: channelOn(), fetch: () => apiOk("가".repeat(2001)) });
-        assert.equal(await p.send(CHANNEL, { content: JA }), false);
-        assert.match(p.calls.toasts.at(-1), /2000文字を超えています/);
+    it("results over 2000 characters: first piece replaces the message, the rest are posted in order and not translated again", async () => {
+        const line = "가".repeat(900) + ".";
+        const ko = [line, line, line, line, line].join("\n"); // 4504 chars
+        const p = loadPlugin({ storage: channelOn(), fetch: () => apiOk(ko) });
+        const body = { content: JA, nonce: "1", message_reference: { message_id: "55" } };
+        const res = await p.send(CHANNEL, body);
+        assert.equal(res.body.content.length <= 2000, true);
+        assert.deepEqual({ ...res.body, content: undefined }, { ...body, content: undefined }, "reply and other fields stay on the first piece");
+        await tick(30);
+        assert.equal(p.calls.posts.length, 2);
+        const pieces = [res.body.content, ...p.calls.posts.map(x => x.body.content)];
+        for (const piece of pieces) assert.ok(piece.length > 0 && piece.length <= 2000);
+        assert.equal(pieces.join("\n"), ko);
+        for (const post of p.calls.posts) {
+            assert.equal(post.path, `/channels/${CHANNEL}/messages`);
+            assert.deepEqual(Object.keys(post.body), ["content"]);
+            assert.equal(post.hooked, undefined, "follow-ups bypass the translation hook");
+        }
+        assert.equal(p.calls.fetch.length, 1, "no extra translation for follow-ups");
+        assert.equal(p.calls.toasts.length, 0);
+    });
+
+    it("a failing follow-up toasts how many pieces were not sent", async () => {
+        const line = "가".repeat(900) + ".";
+        const ko = [line, line, line, line, line, line, line, line].join("\n"); // 4 pieces
+        const p = loadPlugin({ storage: channelOn(), fetch: () => apiOk(ko), post: (_p, _b, n) => (n === 1 ? { status: 200, body: {} } : { status: 500, body: {} }) });
+        await p.send(CHANNEL, { content: JA });
+        await tick(30);
+        assert.equal(p.calls.posts.length, 2, "stops after the first failure");
+        assert.match(p.calls.toasts.at(-1), /続き2件（全4件中）/);
+    });
+
+    it("a follow-up equal to a pending piece is not translated even if it looks Japanese", async () => {
+        const piece = "가".repeat(1990) + " あ";
+        const p = loadPlugin({ storage: channelOn(), fetch: () => apiOk(piece + "\n" + piece) });
+        const res = await p.send(CHANNEL, { content: JA });
+        await tick(30);
+        assert.equal(p.calls.fetch.length, 1);
+        assert.equal(p.calls.posts.length, 1);
+        assert.equal(p.calls.posts[0].body.content, piece);
+        assert.equal(res.body.content, piece);
+    });
+
+    it("long sources are translated in parallel chunks (max 4) and joined with the original separators", async () => {
+        const para = "あ".repeat(299) + "。";
+        const src = Array.from({ length: 6 }, () => para).join("\n\n");
+        let inflight = 0, peak = 0;
+        const p = loadPlugin({
+            storage: channelOn(),
+            fetch: async (_u, init) => {
+                inflight++; peak = Math.max(peak, inflight);
+                await tick(15);
+                inflight--;
+                const user = JSON.parse(init.body).messages[0].content;
+                assert.ok(user.length < 700, "each call carries one chunk");
+                return apiOk("한");
+            }
+        });
+        const res = await p.send(CHANNEL, { content: src });
+        assert.equal(p.calls.fetch.length, 6);
+        assert.ok(peak > 1 && peak <= 4, `peak ${peak}`);
+        assert.equal(res.body.content, ["한", "한", "한", "한", "한", "한"].join("\n\n"));
+        for (const f of p.calls.fetch) assert.equal(JSON.parse(f.init.body).system[0].text, JSON.parse(p.calls.fetch[0].init.body).system[0].text);
+    });
+
+    it("one failing chunk fails the whole send", async () => {
+        const para = "あ".repeat(299) + "。";
+        const src = [para, para, para].join("\n");
+        const p = loadPlugin({ storage: channelOn(), fetch: (_u, _i, n) => (n === 2 ? apiError(401) : apiOk("한")) });
+        assert.equal(await p.send(CHANNEL, { content: src }), false);
+        assert.match(p.calls.toasts.at(-1), /認証エラー/);
+        assert.equal(p.calls.posts.length, 0);
     });
 
     it("sanitizes contaminated model output", async () => {
@@ -262,7 +330,7 @@ describe("incoming ko -> ja", () => {
         assert.equal(p.calls.fetch.length, 1);
         const b = JSON.parse(p.calls.fetch[0].init.body);
         assert.equal(b.model, "claude-sonnet-5-5"); // short message -> sonnet
-        assert.equal(b.max_tokens, 4096);
+        assert.equal(b.max_tokens, 16384);
         assert.equal(b.output_config.effort, "medium");
         assert.equal("thinking" in b, false);
         assert.equal(b.fallbacks, "default");

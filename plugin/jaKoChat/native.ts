@@ -9,7 +9,7 @@ import { IpcMainInvokeEvent, shell } from "electron";
 import { appendFile, mkdir, readFile } from "fs/promises";
 import { join } from "path";
 
-import { logFileName, sanitizeOutput } from "./utils";
+import { logFileName, sanitizeOutput, scaledTimeoutMs } from "./utils";
 
 export interface TranslateRequest {
     backend: "api" | "claudeCode";
@@ -67,13 +67,14 @@ async function translateViaApi(req: TranslateRequest): Promise<TranslateResult> 
     const client = getClient(req.apiKey.trim());
     const controller = new AbortController();
     if (req.requestId) controllers.set(req.requestId, controller);
-    const opts = { signal: controller.signal };
+    // 30s + 40ms per input character, at most 120s (the client default of 30s still applies to short inputs)
+    const opts = { signal: controller.signal, timeout: scaledTimeoutMs(req.user.length, 30_000, 120_000) };
     const startedAt = Date.now();
 
     const accurate = req.quality === "accurate";
     const common = {
         model: req.model,
-        max_tokens: accurate ? 4096 : 1024,
+        max_tokens: accurate ? 16384 : 8192,
         system: [{ type: "text" as const, text: req.system, cache_control: { type: "ephemeral" as const } }],
         messages: [{ role: "user" as const, content: req.user }],
         output_config: {
@@ -188,10 +189,11 @@ function translateViaClaudeCode(req: TranslateRequest): Promise<TranslateResult>
             return resolve({ ok: false, error: `claude CLIを起動できません: ${String(e)}` });
         }
 
+        const timeoutMs = scaledTimeoutMs(req.user.length, 60_000, 180_000);
         timer = setTimeout(() => {
             child.kill();
-            finish({ ok: false, error: "Claude Code CLIが60秒でタイムアウトしました。" });
-        }, 60_000);
+            finish({ ok: false, error: `Claude Code CLIが${Math.round(timeoutMs / 1000)}秒でタイムアウトしました。` });
+        }, timeoutMs);
 
         let out = "";
         let err = "";
@@ -252,8 +254,13 @@ export async function openLogFolder(_: IpcMainInvokeEvent): Promise<void> {
 }
 
 export function cancel(_: IpcMainInvokeEvent, requestId: string) {
-    controllers.get(requestId)?.abort();
-    controllers.delete(requestId);
+    // chunks of one long translation are registered as `${requestId}#${index}`
+    for (const [id, controller] of [...controllers]) {
+        if (id === requestId || id.startsWith(`${requestId}#`)) {
+            controller.abort();
+            controllers.delete(id);
+        }
+    }
 }
 
 // Opens the TLS connection only; no API call is made and no credentials are sent.
