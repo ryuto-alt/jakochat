@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { buildExplainSystem, buildJaToKoSystem, buildKoToJaSystem } from "./prompts.ts";
-import { parseGlossary, applyGlossaryJa, fixGlossaryKo, fixGlossaryJa, makePrefetchKey, prefetchKeyMatches, throttleReady, countTextLength, hasLaughter, hashText, pickReceiveModel, replaceChoseongReplies, stripAddedLaughter, stripNonText, sanitizeOutput, looksContaminated, shouldLog, logFileName, buildResultLine, buildFeedbackLine, feedbackKey, splitText, splitForSend, mapLimit, translateInChunks, scaledTimeoutMs, LONG_SPLIT_CHARS, MESSAGE_LIMIT } from "./utils.ts";
+import { parseGlossary, applyGlossaryJa, fixGlossaryKo, fixGlossaryJa, makePrefetchKey, prefetchKeyMatches, throttleReady, countTextLength, hasLaughter, hashText, pickReceiveModel, replaceChoseongReplies, stripAddedLaughter, stripAddedTilde, stripNonText, sanitizeOutput, looksContaminated, shouldLog, logFileName, buildResultLine, buildFeedbackLine, feedbackKey, splitText, splitForSend, mapLimit, translateInChunks, scaledTimeoutMs, LONG_SPLIT_CHARS, MESSAGE_LIMIT } from "./utils.ts";
 const a = n => "가".repeat(n);
 const pick = n => pickReceiveModel(countTextLength(a(n)), 40);
 for (const n of [0, 1, 9, 10, 39]) assert.equal(pick(n), "claude-sonnet-5-5");
@@ -37,6 +37,15 @@ assert.equal(stripAddedLaughter("ㅎㅇ"), "ㅎㅇ");
 assert.equal(stripAddedLaughter("안녕"), "안녕");
 assert.equal(stripAddedLaughter("a  b\n  c"), "a  b\n  c");
 assert.equal(stripAddedLaughter("ㅎㅇ  "), "ㅎㅇ  ");
+
+assert.equal(stripAddedTilde("大丈夫だよ", "괜찮아~"), "괜찮아");
+assert.equal(stripAddedTilde("飲みすぎないでね 楽しんで！", "너무 많이 마시지 마~ 재밌게 놀아!"), "너무 많이 마시지 마 재밌게 놀아!");
+assert.equal(stripAddedTilde("ありがと～", "고마워~"), "고마워~");
+assert.equal(stripAddedTilde("いいねー", "좋다~"), "좋다~");
+assert.equal(stripAddedTilde("ありがとぉ", "고마워~"), "고마워~");
+assert.equal(stripAddedTilde("ハイボール飲む", "하이볼 마셔~"), "하이볼 마셔");
+assert.equal(stripAddedTilde("これ見て", "이거 봐 https://a.com/~x"), "이거 봐 https://a.com/~x");
+assert.equal(stripAddedTilde("おはよう", "좋은 아침"), "좋은 아침");
 assert.equal(replaceChoseongReplies("ㅇㅇ 맞아"), "응 맞아");
 assert.equal(replaceChoseongReplies("ㅇㅋ"), "알겠어");
 assert.equal(replaceChoseongReplies("ㄹㅇ 조심해"), "진짜 조심해");

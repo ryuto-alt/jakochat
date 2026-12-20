@@ -11,7 +11,7 @@ import {
 import {
     applyGlossaryJa, buildFeedbackLine, buildResultLine, countTextLength, feedbackKey, fixGlossaryJa, fixGlossaryKo,
     type GlossaryEntry, hasHangul, hasLaughter, hashText, logFileName, looksContaminated, modelLabel, parseGlossary,
-    pickReceiveModel, replaceChoseongReplies, shouldLog, shouldTranslateOutgoing, splitForSend, stripAddedLaughter,
+    pickReceiveModel, replaceChoseongReplies, shouldLog, shouldTranslateOutgoing, splitForSend, stripAddedLaughter, stripAddedTilde,
     translateInChunks
 } from "../../plugin/jaKoChat/utils";
 import { translate, type TranslateResult } from "./api";
@@ -350,6 +350,26 @@ function logResult(kind: Kind, trigger: LogTrigger, message: CachedMessage, cont
             model,
             buildVersion: `phoenix-${__VERSION__}`,
             result
+        }));
+    } catch { }
+}
+
+/** Fire-and-forget record of an outgoing JA -> KO translation; never affects sending. */
+function logSend(channelId: string, original: string, output: string, context: ContextLine[], model: string) {
+    if (!isLogOn()) return;
+    try {
+        writeLog(buildResultLine({
+            kind: "send",
+            trigger: "auto",
+            channelId,
+            messageId: "",
+            original,
+            context,
+            relation: getRelation(channelId),
+            gender: getGender(channelId),
+            model,
+            buildVersion: `phoenix-${__VERSION__}`,
+            result: { ok: true, text: output }
         }));
     } catch { }
 }
@@ -914,8 +934,10 @@ async function onSendRequest(req: Phoenix.InterceptedRequest): Promise<Phoenix.R
         }
         let text = res.text;
         if (!hasLaughter(original)) text = stripAddedLaughter(text);
+        text = stripAddedTilde(original, text);
         if (getRelation(channelId) === "partner" || settings.slangLevel !== "high") text = replaceChoseongReplies(text);
         if (!text.trim()) text = res.text;
+        logSend(channelId, original, text, tr.context, tr.model);
         // over the Discord limit: the first piece replaces this message, the rest follow as separate messages
         const pieces = splitForSend(text);
         for (const piece of pieces) saveOriginal(channelId, piece, original);

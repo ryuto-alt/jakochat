@@ -98,6 +98,19 @@ export function stripAddedLaughter(ko: string) {
         .trim();
 }
 
+const JA_STRETCH_RE = /[~～〜]|[\u3041-\u3096]ー|[ぁぃぅぇぉ](?=$|[\s、。！？!?,.…）)」』])/m;
+
+/** Safety net: the Japanese has no lengthening mark, so a Korean ~ right after Hangul was added by the model; remove it. */
+export function stripAddedTilde(ja: string, ko: string) {
+    if (JA_STRETCH_RE.test(ja ?? "")) return ko;
+    const stripped = ko.replace(new RegExp(`(?<=[\\u1100-\\u11FF\\u3131-\\u318E\\uAC00-\\uD7A3])[~～〜]+`, "g"), "");
+    if (stripped === ko) return ko;
+    return stripped
+        .replace(/[ \t]{2,}/g, " ")
+        .replace(/[ \t]+$/gm, "")
+        .trim();
+}
+
 const HANGUL_CHAR = "\u1100-\u11FF\u3131-\u318E\uAC00-\uD7A3";
 const CHOSEONG_REPLIES: Record<string, string> = {
     "ㅇㅇ": "응",
@@ -185,7 +198,7 @@ export interface LogContextLine {
 
 export interface ResultLogInput {
     ts?: Date;
-    kind: "tr" | "ex";
+    kind: "tr" | "ex" | "send";
     trigger: "manual" | "auto" | "retranslate" | "popover";
     channelId: string;
     channelName?: string;

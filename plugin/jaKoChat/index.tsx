@@ -18,7 +18,7 @@ import { ChannelStore, ContextMenuApi, DraftType, GuildStore, Menu, MessageStore
 
 import { BUILD_VERSION } from "./buildVersion";
 import { buildExplainSystem, buildJaToKoSystem, buildKoToJaSystem, buildUserMessage, ContextLine, Gender, Relation } from "./prompts";
-import { applyGlossaryJa, fixGlossaryJa, fixGlossaryKo, GlossaryEntry, parseGlossary, buildFeedbackLine, buildResultLine, countTextLength, feedbackKey, hasLaughter, shouldLog, hashText, looksContaminated, makePrefetchKey, modelLabel, pickReceiveModel, PrefetchKey, prefetchKeyMatches, replaceChoseongReplies, shouldTranslateOutgoing, hasHangul, stripAddedLaughter, throttleReady, splitForSend, translateInChunks } from "./utils";
+import { applyGlossaryJa, fixGlossaryJa, fixGlossaryKo, GlossaryEntry, parseGlossary, buildFeedbackLine, buildResultLine, countTextLength, feedbackKey, hasLaughter, shouldLog, hashText, looksContaminated, makePrefetchKey, modelLabel, pickReceiveModel, PrefetchKey, prefetchKeyMatches, replaceChoseongReplies, shouldTranslateOutgoing, hasHangul, stripAddedLaughter, stripAddedTilde,throttleReady, splitForSend, translateInChunks } from "./utils";
 
 const Native = VencordNative.pluginHelpers.JaKoChat as PluginNative<typeof import("./native")>;
 
@@ -423,6 +423,28 @@ function logResult(kind: Kind, trigger: LogTrigger, message: Message, content: s
             model,
             buildVersion: BUILD_VERSION,
             result
+        }));
+    } catch { }
+}
+
+/** Fire-and-forget record of an outgoing JA -> KO translation; never affects sending. */
+function logSend(channelId: string, original: string, output: string, context: ContextLine[], model: string) {
+    if (!isLogOn()) return;
+    try {
+        writeLog(buildResultLine({
+            kind: "send",
+            trigger: "auto",
+            channelId,
+            channelName: describeChannel(channelId),
+            messageId: "",
+            sender: undefined,
+            original,
+            context,
+            relation: getRelation(channelId),
+            gender: getGender(channelId),
+            model,
+            buildVersion: BUILD_VERSION,
+            result: { ok: true, text: output }
         }));
     } catch { }
 }
@@ -1020,8 +1042,10 @@ export default definePlugin({
             }
             let text = res.text;
             if (!hasLaughter(original)) text = stripAddedLaughter(text);
+            text = stripAddedTilde(original, text);
             if (getRelation(channelId) === "partner" || settings.store.slangLevel !== "high") text = replaceChoseongReplies(text);
             if (!text.trim()) text = res.text;
+            logSend(channelId, original, text, req.context, req.model);
             // over the Discord limit: the first piece replaces this message, the rest follow as separate messages
             const pieces = splitForSend(text);
             msg.content = pieces[0];

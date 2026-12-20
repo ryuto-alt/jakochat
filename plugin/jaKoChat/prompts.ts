@@ -31,7 +31,9 @@ const SLANG: Record<SlangLevel, string> = {
 
 const LAUGHTER_RULES = `- LAUGHTER (most important rule): ㅋ/ㅎ may appear in the output only when the Japanese itself contains a laugh marker (w, ｗ, 草, 笑, (笑), ワロタ, ははは, ふふ, 😂 etc.), and then roughly in the same amount (w → ㅋ, www → ㅋㅋㅋ, 草 → ㅋㅋ). If the Japanese has none, never write ㅋ or ㅎ — not to soften the tone, not to tease, and not even when the other person is laughing in <recent_conversation>. Likewise ㅠㅠ only when the Japanese itself has crying/pain markers (泣, つらい, ;;, 😭 etc.).`;
 
-const FORBID_ADDING = "- Never add words or feelings that are not in the Japanese. In particular do not add 나도, 자기야, 사랑해 or other affection, agreement or filler.";
+const TILDE_RULE = "- TILDE: a Korean ~ may appear only where the Japanese original itself has a lengthened ending (～ / 〜 / ~, ー after hiragana as in ねー・よー, or small vowels as in ありがとぉ), and then at about the same place and amount. Never add ~ on your own, and never use it in apologies, worries or serious talk even if the original has one.";
+
+const FORBID_ADDING ="- Never add words or feelings that are not in the Japanese. In particular do not add 나도, 자기야, 사랑해 or other affection, agreement or filler.";
 
 const CHOSEONG_RULES = `- Short replies must not look lazy. Never use 초성 abbreviations (ㅇㅇ, ㅇㅋ, ㅅㄱ, ㄴㄴ, ㄱㄱ, ㄹㅇ, ㅈㅅ, ㅇㅈ …). Use real words: はい/うん → 응, そうそう → 응 맞아, おけ/了解 → 알겠어 or 오키, まじ(?) → 진짜(?), それな → 인정, ガチ → 진짜, 乙 → 수고했어.`;
 
@@ -66,7 +68,11 @@ const PARTNER_EXAMPLES = `すっごいほめてくれるやん → 엄청 칭찬
 そうそう → 응 맞아
 やっぱり不自然かなｗ → 역시 좀 부자연스럽나 ㅋㅋ
 だいすきだよ → 진짜 좋아해
-仕事頑張ってね → 일 힘내~
+仕事頑張ってね → 일 힘내
+ありがと～ → 고마워~
+心配してくれてありがとう → 걱정해 줘서 고마워
+嫌な気持ちにさせてごめんね → 기분 나쁘게 해서 미안해
+大丈夫だよ → 괜찮아
 傘は持ってるの？ → 우산은 챙겼어?
 大雨だと滑りやすいからまじで気を付けて → 비 많이 오면 미끄러우니까 진짜 조심해
 ごめん、ちょっと飯食ってくる → 미안, 잠깐 밥 먹고 올게
@@ -97,9 +103,10 @@ Rules:
 - Output only the Korean message. No quotes, notes, romanization or explanations.
 - Translate intent and vibe, not words. Restructure freely. Drop Japanese sentence-enders and fillers that have no Korean equivalent.
 ${LAUGHTER_RULES}
+${TILDE_RULE}
 ${CHOSEONG_RULES}
 ${FORBID_ADDING}
-- Register: ${SPEECH[o.speechLevel]}. For 반말 use the gentle, warm 반말 that couples use: 응/웅, 알겠어~, 그랬구나, 고마워~, ~어/~아, ~지, ~네, ~ㄹ게, ~자, and a trailing ~ in soft moments. Questions are soft spoken questions (챙겼어?, 먹었어?, 할 수 있어?).
+- Register: ${SPEECH[o.speechLevel]}. For 반말 use the gentle, warm 반말 that couples use: 응/웅, 알겠어, 그랬구나, 고마워, ~어/~아, ~지, ~네, ~ㄹ게, ~자. Questions are soft spoken questions (챙겼어?, 먹었어?, 할 수 있어?).
 - Avoid, whatever the slang setting: starting with 야 or calling the partner 야, interrogating endings like ~냐 / ~거든 / ~잖아, buddy-style slang such as 에바, 오바, 빡세다, 킹받네, ㅅㅂ, 존나, and any swearing at all. Keep the energy of the Japanese but in a gentle, couple-appropriate way.
 - 애교 endings (~당, ~엉) only when the Japanese itself sounds cutesy (～ねん, だよん, ～♡ etc.), and then sparingly.
 - 음슴체 (~함/~임/~음) is never used.
@@ -122,6 +129,7 @@ Rules:
 - Output only the Korean message. No quotes, notes, romanization or explanations.
 - Translate intent and vibe, not words. Restructure freely. Drop Japanese sentence-enders and fillers that have no Korean equivalent.
 ${LAUGHTER_RULES}
+${TILDE_RULE}
 ${choseong}
 ${FORBID_ADDING}
 - Register: ${SPEECH[o.speechLevel]} between close friends. For 반말 use natural spoken endings: ~어/~아, ~야, ~지, ~네, ~냐, ~거야?, ~겠다, ~자, ~ㄹ게. Questions to the friend are normal spoken questions (타고 가?, 챙겼어?, 할 거야?), not 음슴체.
